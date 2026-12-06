@@ -536,7 +536,7 @@ impl SyncStore {
 
         let sha = sha256_hex(raw.as_bytes());
         let slug = derive_slug(rel_path);
-        let frontmatter_json = serde_json::to_string(&parsed_doc.frontmatter)?;
+        let frontmatter_json = serialize_frontmatter_json(&parsed_doc.frontmatter);
 
         let (default_author_type, default_author_id) = match actor {
             Actor::Agent(id) => ("agent".to_string(), id.clone()),
@@ -777,5 +777,63 @@ fn parse_hunk_old_range(header: &str) -> BrainResult<(usize, usize)> {
             .parse::<usize>()
             .map_err(|_| BrainError::InvalidInput(format!("invalid hunk start: {header}")))?;
         Ok((s, 1))
+    }
+}
+
+fn serialize_frontmatter_json(fm: &crate::NoteFrontmatter) -> String {
+    if let Ok(json) = serde_json::to_string(fm) {
+        return json;
+    }
+    match serde_yaml::to_value(fm) {
+        Ok(yaml_val) => {
+            let json_val = yaml_value_to_json(&yaml_val);
+            serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".to_string())
+        }
+        Err(_) => "{}".to_string(),
+    }
+}
+
+fn yaml_key_to_string(key: &serde_yaml::Value) -> String {
+    match key {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::Null => "null".to_string(),
+        other => serde_yaml::to_string(other)
+            .unwrap_or_else(|_| "key".to_string())
+            .trim()
+            .to_string(),
+    }
+}
+
+fn yaml_value_to_json(val: &serde_yaml::Value) -> serde_json::Value {
+    match val {
+        serde_yaml::Value::Null => serde_json::Value::Null,
+        serde_yaml::Value::Bool(b) => serde_json::Value::Bool(*b),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_json::Value::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                serde_json::Value::Number(u.into())
+            } else if let Some(f) = n.as_f64() {
+                serde_json::Number::from_f64(f)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        serde_yaml::Value::String(s) => serde_json::Value::String(s.clone()),
+        serde_yaml::Value::Sequence(seq) => {
+            serde_json::Value::Array(seq.iter().map(yaml_value_to_json).collect())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map {
+                obj.insert(yaml_key_to_string(k), yaml_value_to_json(v));
+            }
+            serde_json::Value::Object(obj)
+        }
+        serde_yaml::Value::Tagged(tagged) => yaml_value_to_json(&tagged.value),
     }
 }
