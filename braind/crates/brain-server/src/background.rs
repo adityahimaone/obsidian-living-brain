@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use brain_core::{
-    Actor, DomainEvent,
-    domain::zone::ZoneGatekeeper,
+    Actor, DomainEvent, TailscalePeerUpsert,
+    domain::{frontmatter::slugify, zone::ZoneGatekeeper},
     jev::JevDecision,
     sync_store::sha256_hex,
     tree::project_canvases_to_vault,
@@ -318,4 +319,157 @@ pub fn spawn_fs_watcher(state: Arc<AppState>) -> Option<RecommendedWatcher> {
     });
 
     Some(watcher)
+}
+
+// --- Lightweight 30s Tailscale Peer Discovery (ADR-0014) ---
+
+#[derive(Debug, Deserialize)]
+struct TailscaleStatusJson {
+    #[serde(rename = "Self")]
+    self_node: Option<TailscalePeerJson>,
+    #[serde(rename = "Peer", default)]
+    peers: HashMap<String, TailscalePeerJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TailscalePeerJson {
+    #[serde(rename = "HostName", default)]
+    host_name: String,
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
+    #[serde(rename = "TailscaleIPs", default)]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "Online", default)]
+    online: bool,
+    #[serde(rename = "LastSeen", default)]
+    last_seen: Option<String>,
+}
+
+/// Parse `tailscale status --json` output into VPS Hub (`Self`) and Tailnet `Peer` upserts.
+pub fn parse_tailscale_status_json(raw: &str) -> Result<Vec<TailscalePeerUpsert>, serde_json::Error> {
+    let parsed: TailscaleStatusJson = serde_json::from_str(raw)?;
+    let mut out = Vec::new();
+
+    if let Some(self_node) = parsed.self_node {
+        let name = if !self_node.host_name.trim().is_empty() {
+            self_node.host_name.trim().to_string()
+        } else {
+            self_node
+                .dns_name
+                .split('.')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("vps-hub")
+                .to_string()
+        };
+        let platform = if self_node.os.trim().is_empty() {
+            "linux".to_string()
+        } else {
+            self_node.os
+        };
+        out.push(TailscalePeerUpsert {
+            device_id: "vps-hub".to_string(),
+            device_name: name,
+            platform,
+            is_hub: true,
+            tailnet_ip: self_node.tailscale_ips.into_iter().next(),
+            is_online: true,
+            last_seen_at: None,
+        });
+    }
+
+    for peer in parsed.peers.into_values() {
+        let name = if !peer.host_name.trim().is_empty() {
+            peer.host_name.trim().to_string()
+        } else {
+            peer.dns_name
+                .split('.')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tailnet-peer")
+                .to_string()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let dev_id = format!("ts-{}", slugify(&name));
+        out.push(TailscalePeerUpsert {
+            device_id: dev_id,
+            device_name: name,
+            platform: peer.os,
+            is_hub: false,
+            tailnet_ip: peer.tailscale_ips.into_iter().next(),
+            is_online: peer.online,
+            last_seen_at: peer.last_seen,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Apply parsed Tailscale peers into `sync_devices` and emit SSE updates.
+pub fn sync_tailscale_peers_into_db(state: &AppState, peers: &[TailscalePeerUpsert]) {
+    let connected = state.connected_ws_device_ids();
+    for peer in peers {
+        if let Ok(dev) = state.db.upsert_tailscale_peer(peer, &connected) {
+            state.emit_device_sync_updated(&dev);
+        }
+    }
+}
+
+/// Spawn 30-second background Tailscale Peer Discovery (`tailscale status --json`).
+/// Gracefully skips when `tailscale` binary is absent or fails.
+pub fn spawn_tailscale_discovery(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut logged_missing = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let cmd = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::process::Command::new("tailscale")
+                    .args(["status", "--json"])
+                    .output(),
+            )
+            .await;
+
+            match cmd {
+                Ok(Ok(output)) if output.status.success() => {
+                    if let Ok(raw) = String::from_utf8(output.stdout) {
+                        match parse_tailscale_status_json(&raw) {
+                            Ok(peers) => {
+                                sync_tailscale_peers_into_db(&state, &peers);
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = %err, "Tailscale status JSON parse skipped");
+                            }
+                        }
+                    }
+                }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !logged_missing {
+                        tracing::debug!("tailscale CLI not found; skipping peer discovery");
+                    }
+                    break;
+                }
+                Ok(Ok(output)) => {
+                    if !logged_missing {
+                        tracing::debug!(
+                            status = ?output.status.code(),
+                            "tailscale status --json exited non-zero; will retry"
+                        );
+                        logged_missing = true;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "tailscale status command failed");
+                }
+                Err(_) => {
+                    tracing::debug!("tailscale status --json timed out");
+                }
+            }
+        }
+    });
 }

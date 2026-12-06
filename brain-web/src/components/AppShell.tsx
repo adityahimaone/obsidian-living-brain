@@ -1,8 +1,22 @@
 import React, { useMemo, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
+import { brainApi } from '@/lib/api';
 import { Link, useRouter } from '@/lib/router';
 import { colorForDomain } from '@/lib/format';
 import type { KnowledgeTreeNode } from '@/types/brain';
+import { SidebarDeviceWidget } from '@/components/DeviceSyncPanel';
+import { DitherSkeleton } from '@/components/DitherSurface';
+import {
+  UiButton,
+  UiCollapsible,
+  UiCollapsiblePanel,
+  UiCollapsibleTrigger,
+  UiPopover,
+  UiPopoverClose,
+  UiPopoverContent,
+  UiPopoverTrigger,
+  UiTooltip,
+} from '@/components/ui';
 import {
   IconAlert,
   IconBot,
@@ -10,13 +24,17 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconFile,
+  IconFingerprint,
   IconGlobe,
   IconGraph,
   IconHome,
   IconKey,
+  IconLoader,
   IconLock,
+  IconLogOut,
   IconMoon,
   IconSearch,
+  IconShield,
   IconSidebar,
   IconSpark,
   IconSun,
@@ -77,16 +95,13 @@ function SidebarTreeBranch({
   const hasInside = node.children.length > 0 || node.notes.length > 0;
 
   return (
-    <div>
-      <button
-        type="button"
+    <UiCollapsible open={isOpen} onOpenChange={() => onToggle(node.id)}>
+      <UiCollapsibleTrigger
         className="tree-row"
         style={{ paddingLeft: `${8 + depth * 14}px` }}
-        onClick={() => onToggle(node.id)}
-        aria-expanded={isOpen}
       >
-        <span style={{ display: 'inline-flex', width: 14, color: 'var(--ink-3)' }}>
-          {hasInside ? isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} /> : null}
+        <span style={{ display: 'inline-flex', width: 14, color: 'var(--ink-3)', flexShrink: 0 }}>
+          {hasInside ? (isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />) : null}
         </span>
         <span className="domain-dot" style={{ background: dotColor }} />
         <span className="tree-label" title={node.description || node.label}>
@@ -100,61 +115,62 @@ function SidebarTreeBranch({
           />
         )}
         <span className="tree-count tabular">{node.note_count}</span>
-      </button>
+      </UiCollapsibleTrigger>
 
-      {isOpen && (
-        <div>
-          {node.children.map((child) => (
-            <SidebarTreeBranch
-              key={child.id}
-              node={child}
-              depth={depth + 1}
-              activeSlug={activeSlug}
-              expanded={expanded}
-              onToggle={onToggle}
-            />
-          ))}
-          {node.notes.map((n) => (
-            <Link
-              key={`${node.id}-${n.id}`}
-              to={`/n/${encodeURIComponent(n.slug)}`}
-              className={`tree-note-link ${activeSlug === n.slug ? 'active' : ''}`}
-              style={{ paddingLeft: `${28 + depth * 14}px` }}
-            >
-              <IconFile size={12} />
-              <span className="tree-label">{n.title}</span>
-              {n.security_zone === 'public' ? (
-                <IconGlobe size={11} />
-              ) : (
-                <IconLock size={11} />
-              )}
-            </Link>
-          ))}
-        </div>
-      )}
-    </div>
+      <UiCollapsiblePanel>
+        {node.children.map((child) => (
+          <SidebarTreeBranch
+            key={child.id}
+            node={child}
+            depth={depth + 1}
+            activeSlug={activeSlug}
+            expanded={expanded}
+            onToggle={onToggle}
+          />
+        ))}
+        {node.notes.map((n) => (
+          <Link
+            key={`${node.id}-${n.id}`}
+            to={`/n/${encodeURIComponent(n.slug)}`}
+            className={`tree-note-link ${activeSlug === n.slug ? 'active' : ''}`}
+            style={{ paddingLeft: `${28 + depth * 14}px` }}
+          >
+            <IconFile size={12} />
+            <span className="tree-label">{n.title}</span>
+            {n.security_zone === 'public' ? <IconGlobe size={11} /> : <IconLock size={11} />}
+          </Link>
+        ))}
+      </UiCollapsiblePanel>
+    </UiCollapsible>
   );
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     auth,
+    setAuth,
+    refreshAuth,
     theme,
     toggleTheme,
     sidebarOpen,
     setSidebarOpen,
     setCmdOpen,
-    setAuthModalOpen,
+    setSecurityModalOpen,
+    passkeyBannerDismissed,
+    dismissPasskeyBanner,
     sseStatus,
     tree,
     treeLoading,
     toasts,
+    pushToast,
     dismissToast,
+    bumpDataVersion,
   } = useBrain();
   const { route } = useRouter();
   const [filterText, setFilterText] = useState('');
   const [zoneFilter, setZoneFilter] = useState<'all' | 'public' | 'private'>('all');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [enrollingBanner, setEnrollingBanner] = useState(false);
 
   const activeSlug = route.name === 'note' ? route.slug : undefined;
 
@@ -167,19 +183,69 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setExpanded((prev) => ({ ...prev, [id]: !(prev[id] ?? false) }));
   };
 
+  const handleQuickEnrollPasskey = async () => {
+    setEnrollingBanner(true);
+    try {
+      const res = await brainApi.registerPasskey();
+      setAuth((prev) => ({
+        ...prev,
+        has_passkeys: res.passkey_count > 0,
+        passkey_count: res.passkey_count,
+      }));
+      pushToast({
+        kind: 'success',
+        title: 'Biometric Passkey added',
+        detail: `${res.passkey.label || 'Device passkey'} ready for 1-tap vault unlock.`,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Passkey enrollment cancelled',
+        detail: err instanceof Error ? err.message : 'Open Security & Passkeys to retry.',
+      });
+    } finally {
+      setEnrollingBanner(false);
+    }
+  };
+
+  const handleQuickLogout = async () => {
+    try {
+      await brainApi.logout();
+      setAuth({
+        authenticated: false,
+        is_owner: false,
+        has_passkeys: auth.has_passkeys,
+        passkey_count: auth.passkey_count,
+        password_enabled: auth.password_enabled,
+      });
+      bumpDataVersion();
+      void refreshAuth();
+      pushToast({ kind: 'info', title: 'Vault locked', detail: 'Signed out cleanly.' });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Sign-out failed',
+        detail: err instanceof Error ? err.message : 'Unable to clear session.',
+      });
+    }
+  };
+
+  const showPasskeyPrompt =
+    auth.authenticated && (auth.passkey_count ?? 0) === 0 && !passkeyBannerDismissed;
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-left">
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Toggle Knowledge Tree sidebar"
-            title="Toggle Knowledge Tree"
-            onClick={() => setSidebarOpen((o) => !o)}
-          >
-            <IconSidebar size={16} />
-          </button>
+          <UiTooltip label="Toggle Knowledge Tree sidebar">
+            <UiButton
+              size="icon"
+              aria-label="Toggle Knowledge Tree sidebar"
+              onClick={() => setSidebarOpen((o) => !o)}
+            >
+              <IconSidebar size={16} />
+            </UiButton>
+          </UiTooltip>
 
           <Link to="/" className="brand-mark">
             <span className="brand-glyph">B</span>
@@ -189,7 +255,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <nav className="topbar-nav" aria-label="Primary navigation">
             <Link to="/" className={`nav-pill ${route.name === 'home' ? 'active' : ''}`}>
               <IconHome size={14} />
-              <span>{auth.is_owner ? 'Dashboard' : 'Garden'}</span>
+              <span>Dashboard</span>
             </Link>
             <Link to="/tree" className={`nav-pill ${route.name === 'tree' ? 'active' : ''}`}>
               <IconTree size={14} />
@@ -235,44 +301,78 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <div className="topbar-right">
-          <button
-            type="button"
-            className="cmd-trigger"
-            onClick={() => setCmdOpen(true)}
-            aria-label="Open hybrid search command palette"
-          >
-            <IconSearch size={14} />
-            <span>Search brain...</span>
-            <kbd>⌘K</kbd>
-          </button>
+          <UiTooltip label="Hybrid Search & Commands" shortcut="mod+k">
+            <button
+              type="button"
+              className="cmd-trigger"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open hybrid search command palette"
+            >
+              <IconSearch size={14} />
+              <span>Search brain...</span>
+              <kbd>⌘K</kbd>
+            </button>
+          </UiTooltip>
 
-          <div
-            className="sse-pill"
-            title={`Live event stream: ${sseStatus}`}
-            aria-label={`Event stream status ${sseStatus}`}
-          >
-            <span className={`status-dot ${sseStatus}`} />
-            <span>{sseStatus === 'live' ? 'SSE' : sseStatus}</span>
-          </div>
+          <UiTooltip label={`Live SSE stream: ${sseStatus}`}>
+            <div
+              className="sse-pill"
+              aria-label={`Event stream status ${sseStatus}`}
+              tabIndex={0}
+            >
+              <span className={`status-dot ${sseStatus}`} />
+              <span>{sseStatus === 'live' ? 'SSE' : sseStatus}</span>
+            </div>
+          </UiTooltip>
 
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={toggleTheme}
-            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-          >
-            {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
-          </button>
+          <UiTooltip label={`Switch to ${theme === 'dark' ? 'Warm Paper' : 'Obsidian Ink'}`}>
+            <UiButton
+              size="icon"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
+            </UiButton>
+          </UiTooltip>
 
-          <button
-            type="button"
-            className={`btn btn-sm ${auth.is_owner ? 'btn-accent' : ''}`}
-            onClick={() => setAuthModalOpen(true)}
-          >
-            <IconKey size={13} />
-            <span>{auth.is_owner ? 'Owner Studio' : 'Sign In'}</span>
-          </button>
+          <UiPopover>
+            <UiPopoverTrigger
+              className="btn btn-sm btn-accent"
+              aria-label="Owner account and security menu"
+            >
+              <IconShield size={13} />
+              <span>Security</span>
+            </UiPopoverTrigger>
+            <UiPopoverContent align="end" side="bottom" className="account-popover">
+              <div className="account-popover-head">
+                <div className="eyebrow" style={{ marginBottom: 2 }}>
+                  Owner Vault Session
+                </div>
+                <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                  {auth.email || 'Vault Owner'}
+                </div>
+                <div className="mono tabular" style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}>
+                  {auth.passkey_count ?? 0} passkey{(auth.passkey_count ?? 0) === 1 ? '' : 's'} · {auth.auth_method || 'session'}
+                </div>
+              </div>
+              <div className="account-popover-actions">
+                <UiPopoverClose
+                  className="account-popover-item"
+                  onClick={() => setSecurityModalOpen(true)}
+                >
+                  <IconFingerprint size={14} />
+                  <span>Security &amp; Passkeys</span>
+                </UiPopoverClose>
+                <UiPopoverClose
+                  className="account-popover-item is-danger"
+                  onClick={() => void handleQuickLogout()}
+                >
+                  <IconLogOut size={14} />
+                  <span>Sign Out &amp; Lock Vault</span>
+                </UiPopoverClose>
+              </div>
+            </UiPopoverContent>
+          </UiPopover>
         </div>
       </header>
 
@@ -309,8 +409,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div className="sidebar-scroll">
             {treeLoading && !tree ? (
-              <div style={{ padding: '14px 10px', color: 'var(--ink-3)', fontSize: 12.5 }}>
-                Loading tree hierarchy...
+              <div style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <DitherSkeleton height={12} width="78%" />
+                <DitherSkeleton height={12} width="64%" />
+                <DitherSkeleton height={12} width="86%" />
               </div>
             ) : filteredRoots.length === 0 ? (
               <div style={{ padding: '14px 10px', color: 'var(--ink-3)', fontSize: 12.5 }}>
@@ -373,9 +475,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </>
             )}
           </div>
+
+          <SidebarDeviceWidget />
         </aside>
 
-        <main className="main-content">{children}</main>
+        <main className="main-content">
+          {showPasskeyPrompt && (
+            <div className="passkey-banner" role="region" aria-label="Passkey enrollment prompt">
+              <div className="passkey-banner-copy">
+                <IconFingerprint size={16} />
+                <span>
+                  <strong>Enable 1-tap biometric unlock:</strong> Register Touch ID, Face ID, or
+                  Windows Hello as a passkey (your Argon2id password remains your fallback).
+                </span>
+              </div>
+              <div className="passkey-banner-actions">
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  disabled={enrollingBanner}
+                  onClick={() => void handleQuickEnrollPasskey()}
+                >
+                  {enrollingBanner ? <IconLoader size={12} /> : <IconKey size={12} />}
+                  <span>{enrollingBanner ? 'Enrolling...' : 'Add Biometric Passkey'}</span>
+                </UiButton>
+                <UiButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setSecurityModalOpen(true)}
+                >
+                  Manage
+                </UiButton>
+                <UiButton
+                  size="icon"
+                  aria-label="Dismiss passkey prompt"
+                  onClick={dismissPasskeyBanner}
+                  style={{ height: 24, minWidth: 24 }}
+                >
+                  <IconX size={12} />
+                </UiButton>
+              </div>
+            </div>
+          )}
+
+          {children}
+        </main>
       </div>
 
       {toasts.length > 0 && (

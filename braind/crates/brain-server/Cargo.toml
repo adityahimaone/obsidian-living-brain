@@ -43,6 +43,9 @@ notify = "7"
 hmac = "0.12"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+argon2.workspace = true
+webauthn-rs.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

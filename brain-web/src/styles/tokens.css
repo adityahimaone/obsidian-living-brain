@@ -1,6 +1,8 @@
 :root,
 [data-theme='light'] {
   color-scheme: light;
+
+  /* Warm Paper Palette */
   --bg: #faf9f6;
   --bg-subtle: #f3f0e9;
   --surface: #ffffff;
@@ -26,20 +28,49 @@
   --diff-add-ink: #065f46;
   --diff-del-bg: #fef2f2;
   --diff-del-ink: #991b1b;
-  --shadow-popover: 0 12px 32px rgba(22, 22, 20, 0.08), 0 1px 2px rgba(22, 22, 20, 0.06);
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(22, 22, 20, 0.04), 0 0 0 1px rgba(22, 22, 20, 0.02);
+  --shadow-popover: 0 12px 32px rgba(22, 22, 20, 0.09), 0 2px 6px rgba(22, 22, 20, 0.05);
+  --shadow-modal: 0 24px 64px rgba(22, 22, 20, 0.16), 0 2px 8px rgba(22, 22, 20, 0.08);
+
+  /* Ordered-Dither Theme Tokens (dithercn.dev engine) */
+  --dither-paper: #faf9f6;
+  --dither-ink: #161614;
+  --dither-accent: #1d4ed8;
+  --dither-muted: #c9c3b6;
+  --dither-cell: 3px;
+  --dither-bloom: 0.45;
+  --dither-color-blue: #1d4ed8;
+  --dither-color-purple: #6d28d9;
+  --dither-color-green: #15803d;
+  --dither-color-pink: #be185d;
+  --dither-color-orange: #c2410c;
+  --dither-color-red: #b91c1c;
+  --dither-color-grey: #87837a;
+
+  /* Typography */
   --font-serif: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Georgia, serif;
   --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --topbar-h: 48px;
-  --sidebar-w: 272px;
-  --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Geometry */
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 11px;
+  --topbar-h: 50px;
+  --sidebar-w: 276px;
+
+  /* Emil Kowalski Custom Easing Curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 [data-theme='dark'] {
   color-scheme: dark;
+
+  /* Obsidian Ink Palette */
   --bg: #0d0e11;
   --bg-subtle: #12141a;
   --surface: #151820;
@@ -53,7 +84,7 @@
   --accent: #60a5fa;
   --accent-hover: #93c5fd;
   --accent-soft: rgba(96, 165, 250, 0.12);
-  --accent-border: rgba(96, 165, 250, 0.3);
+  --accent-border: rgba(96, 165, 250, 0.32);
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.12);
   --warn: #fbbf24;
@@ -65,5 +96,24 @@
   --diff-add-ink: #6ee7b7;
   --diff-del-bg: rgba(239, 68, 68, 0.14);
   --diff-del-ink: #fca5a5;
-  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.04);
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.62), 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  /* Ordered-Dither Theme Tokens (Dark Obsidian Ink) */
+  --dither-paper: #0d0e11;
+  --dither-ink: #f1efe9;
+  --dither-accent: #60a5fa;
+  --dither-muted: #2c3140;
+  --dither-cell: 3px;
+  --dither-bloom: 0.85;
+  --dither-color-blue: #60a5fa;
+  --dither-color-purple: #a78bfa;
+  --dither-color-green: #34d399;
+  --dither-color-pink: #f472b6;
+  --dither-color-orange: #fb923c;
+  --dither-color-red: #f87171;
+  --dither-color-grey: #6e6c65;
 }

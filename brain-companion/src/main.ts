@@ -9,6 +9,7 @@ import {
 } from "obsidian";
 import { BrainApiClient, defaultHttpTransport } from "./api";
 import { ConflictsModal } from "./modals/conflicts-modal";
+import { DevicesStatusModal } from "./modals/devices-modal";
 import { ProposalsModal } from "./modals/proposals-modal";
 import { TriageQueueModal } from "./modals/triage-modal";
 import { BrainCompanionSettingTab } from "./settings";
@@ -17,23 +18,34 @@ import {
   BrainCompanionSettings,
   DEFAULT_EXCLUDED_PREFIXES,
   DEFAULT_SETTINGS,
+  DevicePlatform,
   PersistedPluginData,
   SyncStatusSnapshot,
 } from "./types";
 import {
+  detectPlatform,
   extractFrontmatterId,
   formatStatusBarText,
+  generateDeviceId,
   getParentDir,
   isExcludedPath,
   normalizeVaultPath,
 } from "./utils";
 
-function detectDefaultDeviceName(): string {
-  if (Platform.isIosApp) return "obsidian-ios";
-  if (Platform.isAndroidApp) return "obsidian-android";
-  if (Platform.isMacOS) return "obsidian-macos";
-  if (Platform.isWin) return "obsidian-windows";
-  return "obsidian-device";
+function detectDefaultDeviceName(platform: DevicePlatform): string {
+  switch (platform) {
+    case "ios":
+      return "obsidian-ios";
+    case "android":
+      return "obsidian-android";
+    case "macos":
+      return "obsidian-macos";
+    case "windows":
+      return "obsidian-windows";
+    case "linux":
+    default:
+      return "obsidian-linux";
+  }
 }
 
 /**
@@ -128,6 +140,7 @@ export default class BrainCompanionPlugin extends Plugin {
   settings: BrainCompanionSettings = { ...DEFAULT_SETTINGS };
   api!: BrainApiClient;
   syncEngine!: SyncEngine;
+  detectedPlatform: DevicePlatform = detectPlatform(Platform);
 
   private persistedState: SyncStatePersistence = {
     lastSyncSeq: 0,
@@ -138,6 +151,7 @@ export default class BrainCompanionPlugin extends Plugin {
   private statusTextEl: HTMLElement | null = null;
 
   async onload(): Promise<void> {
+    this.detectedPlatform = detectPlatform(Platform);
     await this.loadPluginState();
 
     this.api = new BrainApiClient(
@@ -162,6 +176,8 @@ export default class BrainCompanionPlugin extends Plugin {
       onStatusChange: (status) => {
         this.renderStatusBar(status);
       },
+      platform: this.detectedPlatform,
+      appVersion: this.manifest.version,
       debounceMs: 400,
     });
 
@@ -197,11 +213,18 @@ export default class BrainCompanionPlugin extends Plugin {
   private async loadPluginState(): Promise<void> {
     const raw = (await this.loadData()) as Partial<PersistedPluginData> | null;
     const savedSettings = raw?.settings ?? ({} as Partial<BrainCompanionSettings>);
+    const hasDeviceId =
+      typeof savedSettings.deviceId === "string" &&
+      savedSettings.deviceId.trim().length > 0;
+    const deviceId = hasDeviceId
+      ? savedSettings.deviceId!.trim()
+      : generateDeviceId();
 
     this.settings = {
       ...DEFAULT_SETTINGS,
-      deviceName: detectDefaultDeviceName(),
+      deviceName: detectDefaultDeviceName(this.detectedPlatform),
       ...savedSettings,
+      deviceId,
       excludedPrefixes:
         Array.isArray(savedSettings.excludedPrefixes) &&
         savedSettings.excludedPrefixes.length > 0
@@ -219,6 +242,11 @@ export default class BrainCompanionPlugin extends Plugin {
           ? { ...raw.knownHashes }
           : {},
     };
+
+    // Persist newly generated deviceId immediately so identity remains stable across restarts
+    if (!hasDeviceId) {
+      await this.savePluginState();
+    }
   }
 
   async savePluginState(): Promise<void> {
@@ -252,6 +280,8 @@ export default class BrainCompanionPlugin extends Plugin {
       },
       notify: (message, timeoutMs) => new Notice(message, timeoutMs),
       onStatusChange: (status) => this.renderStatusBar(status),
+      platform: this.detectedPlatform,
+      appVersion: this.manifest.version,
       debounceMs: 400,
     });
     if (this.settings.autoSync) {
@@ -410,6 +440,14 @@ export default class BrainCompanionPlugin extends Plugin {
         void this.rebuildKnowledgeTreeCanvases();
       },
     });
+
+    this.addCommand({
+      id: "brain-view-devices-sync-status",
+      name: "Brain: View Devices Sync Status",
+      callback: () => {
+        this.openDevicesModal();
+      },
+    });
   }
 
   /* ======================== Actions ======================== */
@@ -491,6 +529,17 @@ export default class BrainCompanionPlugin extends Plugin {
       },
       (remaining) => {
         this.syncEngine.updateCounts({ conflictCount: remaining });
+      }
+    ).open();
+  }
+
+  openDevicesModal(): void {
+    new DevicesStatusModal(
+      this.app,
+      this.api,
+      this.syncEngine.getDeviceId(),
+      async () => {
+        await this.syncEngine.forceFullSync();
       }
     ).open();
   }

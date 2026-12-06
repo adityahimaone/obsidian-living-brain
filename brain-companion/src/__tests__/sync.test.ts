@@ -5,10 +5,13 @@ import {
   SyncStatePersistence,
   SyncVaultAdapter,
   SyncWebSocketLike,
+  detectPlatform,
+  generateDeviceId,
 } from "../sync";
 import {
   BrainCompanionSettings,
   DEFAULT_EXCLUDED_PREFIXES,
+  DevicePlatform,
   SyncChangeRecord,
   SyncStatusSnapshot,
 } from "../types";
@@ -16,6 +19,8 @@ import {
   buildWsUrl,
   classifyDiffLine,
   extractFrontmatterId,
+  formatPlatformLabel,
+  formatRelativeTime,
   formatStatusBarText,
   isExcludedPath,
   parseConflictForkPath,
@@ -99,6 +104,7 @@ function makeSettings(
   return {
     serverUrl: "https://brain-vps.tailnet.ts.net:8787",
     bearerToken: "test-companion-token",
+    deviceId: "11111111-2222-4333-8444-555555555555",
     deviceName: "macbook-test",
     autoSync: true,
     syncIntervalSec: 60,
@@ -113,6 +119,11 @@ function makeHarness(opts: {
   changesResponse?: { latest_seq: number; changes: SyncChangeRecord[] };
   remoteFiles?: Record<string, string>;
   health?: Record<string, unknown>;
+  platform?: DevicePlatform;
+  appVersion?: string;
+  statusHeartbeatMs?: number;
+  progressReportEveryFiles?: number;
+  progressReportIntervalMs?: number;
 } = {}) {
   const vault = new MemoryVault();
   const settings = makeSettings(opts.settings);
@@ -175,6 +186,11 @@ function makeHarness(opts: {
       sockets.push(sock);
       return sock;
     },
+    platform: opts.platform ?? "macos",
+    appVersion: opts.appVersion ?? "0.1.0",
+    statusHeartbeatMs: opts.statusHeartbeatMs ?? 30_000,
+    progressReportEveryFiles: opts.progressReportEveryFiles ?? 5,
+    progressReportIntervalMs: opts.progressReportIntervalMs ?? 500,
     debounceMs: 10,
     remoteEchoTtlMs: 100,
   });
@@ -655,6 +671,333 @@ describe("Debounced vault events, live alert badges & REST API client", () => {
     expect(calls[2].url).toContain("/api/plugin/proposals/prop-1/decide");
     expect(calls[3].url).toContain("/api/plugin/conflicts/3/resolve");
     expect(calls[4].url).toContain("/api/plugin/tree/rebuild");
+  });
+});
+
+describe("ADR-0014 Device Identity, Platform Detection, Live Progress Telemetry & Devices API", () => {
+  it("normalizes Obsidian Platform flags with mobile priority and safe test fallbacks", () => {
+    // Obsidian sets isMacOS: true on iOS/iPadOS; isIosApp must win!
+    expect(detectPlatform({ isIosApp: true, isMacOS: true })).toBe("ios");
+    expect(detectPlatform({ isAndroidApp: true, isLinux: true })).toBe("android");
+    expect(detectPlatform({ isMacOS: true })).toBe("macos");
+    expect(detectPlatform({ isWin: true })).toBe("windows");
+    expect(detectPlatform({ isLinux: true })).toBe("linux");
+
+    // Safe user-agent fallbacks when Obsidian Platform object is unavailable
+    expect(detectPlatform(null, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)")).toBe("ios");
+    expect(detectPlatform(null, "Mozilla/5.0 (Linux; Android 15; SM-S928B)")).toBe("android");
+    expect(detectPlatform(null, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7)")).toBe("macos");
+    expect(detectPlatform(null, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe("windows");
+    expect(detectPlatform(null, "CustomRuntime/1.0")).toBe("linux");
+
+    expect(formatPlatformLabel("macos")).toBe("macOS");
+    expect(formatPlatformLabel("windows")).toBe("Windows");
+    expect(formatPlatformLabel("ios")).toBe("iOS");
+    expect(formatPlatformLabel("android")).toBe("Android");
+    expect(formatPlatformLabel("linux")).toBe("Linux");
+
+    const now = Date.parse("2026-12-06T12:05:00Z");
+    expect(formatRelativeTime("2026-12-06T12:04:55Z", now)).toBe("Just now");
+    expect(formatRelativeTime("2026-12-06T12:03:00Z", now)).toBe("2m ago");
+    expect(formatRelativeTime(null, now)).toBe("Never");
+  });
+
+  it("generates stable UUIDv4 device IDs with Web Crypto and fallback without Node built-ins", () => {
+    const id1 = generateDeviceId();
+    const id2 = generateDeviceId();
+    expect(id1).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(id2).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(id1).not.toBe(id2);
+
+    // Verify fallback path when crypto.randomUUID is absent
+    const originalRandomUUID = globalThis.crypto.randomUUID;
+    Object.defineProperty(globalThis.crypto, "randomUUID", {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      const fallbackId = generateDeviceId();
+      expect(fallbackId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      );
+    } finally {
+      Object.defineProperty(globalThis.crypto, "randomUUID", {
+        value: originalRandomUUID,
+        configurable: true,
+      });
+    }
+  });
+
+  it("emits incremental WS status frames during batch catch-up (0% -> partial -> 100%) and on connect/ack", async () => {
+    const batchChanges: SyncChangeRecord[] = Array.from({ length: 12 }, (_, idx) => ({
+      seq: idx + 1,
+      op: "upsert" as const,
+      rel_path: `30-Knowledge/Note-${idx + 1}.md`,
+      content: `# Note ${idx + 1}\nBody content`,
+      actor: "human:mac",
+    }));
+
+    const h = makeHarness({
+      platform: "android",
+      appVersion: "0.1.0",
+      settings: {
+        deviceId: "android-s24-uuid",
+        deviceName: "aditya-s24",
+      },
+      changesResponse: {
+        latest_seq: 12,
+        changes: batchChanges,
+      },
+      progressReportEveryFiles: 5,
+    });
+
+    // Connect socket BEFORE catch-up so every incremental status frame is transmitted
+    const startPromise = h.engine.start();
+    const sock = h.sockets[0];
+    sock.readyState = 1; // Mark open immediately without triggering duplicate onopen catchUp
+    await startPromise;
+
+    const statusFrames = sock.sentFrames().filter((f) => f.type === "status");
+    // Expect: 0/12 (0%), 5/12 (42%), 10/12 (83%), and final 12/12 (100% synced, pending_ops: 0)
+    expect(statusFrames.length).toBeGreaterThanOrEqual(4);
+
+    expect(statusFrames[0]).toMatchObject({
+      type: "status",
+      device_id: "android-s24-uuid",
+      device_name: "aditya-s24",
+      platform: "android",
+      synced_files: 0,
+      total_files: 12,
+      pending_ops: 12,
+      state: "syncing",
+      app_version: "0.1.0",
+    });
+
+    const partial5 = statusFrames.find(
+      (f) => f.state === "syncing" && f.synced_files === 5 && f.total_files === 12
+    );
+    expect(partial5).toBeDefined();
+    expect(partial5?.last_sync_seq).toBe(5);
+    expect(partial5?.pending_ops).toBe(7);
+
+    const partial10 = statusFrames.find(
+      (f) => f.state === "syncing" && f.synced_files === 10 && f.total_files === 12
+    );
+    expect(partial10).toBeDefined();
+    expect(partial10?.last_sync_seq).toBe(10);
+    expect(partial10?.pending_ops).toBe(2);
+
+    const finalFrame = statusFrames[statusFrames.length - 1];
+    expect(finalFrame).toMatchObject({
+      type: "status",
+      device_id: "android-s24-uuid",
+      device_name: "aditya-s24",
+      platform: "android",
+      last_sync_seq: 12,
+      synced_files: 12,
+      total_files: 12,
+      pending_ops: 0,
+      state: "synced",
+      app_version: "0.1.0",
+    });
+
+    // Also verify onopen sends auth with device_id + platform and initial status frame,
+    // and server status alert triggers status response
+    const beforeOpenCount = sock.sentFrames().length;
+    sock.open();
+    await new Promise((r) => setTimeout(r, 20));
+    const afterOpenFrames = sock.sentFrames().slice(beforeOpenCount);
+    expect(afterOpenFrames[0]).toMatchObject({
+      type: "auth",
+      device: "aditya-s24",
+      device_id: "android-s24-uuid",
+      platform: "android",
+    });
+    expect(afterOpenFrames.some((f) => f.type === "status")).toBe(true);
+
+    const beforeAlertCount = sock.sentFrames().length;
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "alert",
+        kind: "status",
+        triage_count: 1,
+        proposal_count: 0,
+        conflict_count: 0,
+      })
+    );
+    const alertReplyFrames = sock
+      .sentFrames()
+      .slice(beforeAlertCount)
+      .filter((f) => f.type === "status");
+    expect(alertReplyFrames).toHaveLength(1);
+    expect(alertReplyFrames[0].state).toBe("synced");
+
+    h.engine.stop();
+  });
+
+  it("emits status state='conflict' on conflict ack/alert and periodic heartbeat while connected", async () => {
+    const h = makeHarness({
+      platform: "ios",
+      settings: {
+        deviceId: "iphone-16-uuid",
+        deviceName: "iphone-16",
+      },
+      statusHeartbeatMs: 25,
+    });
+
+    await h.engine.start();
+    const sock = h.sockets[0];
+    sock.open();
+    await new Promise((r) => setTimeout(r, 65));
+
+    // Heartbeat should have fired at least once while connected
+    const heartbeatFrames = sock.sentFrames().filter((f) => f.type === "status");
+    expect(heartbeatFrames.length).toBeGreaterThanOrEqual(3);
+
+    // Simulate conflict alert -> must immediately emit state: "conflict"
+    const countBeforeConflict = sock.sentFrames().length;
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "alert",
+        kind: "conflict",
+        conflict_count: 1,
+        fork_path: "_system/_conflicts/note.2026-12-06T12-00-00Z.human-ios.conflict.md",
+      })
+    );
+    const conflictFrames = sock
+      .sentFrames()
+      .slice(countBeforeConflict)
+      .filter((f) => f.type === "status");
+    expect(conflictFrames.length).toBeGreaterThanOrEqual(1);
+    expect(conflictFrames[0]).toMatchObject({
+      type: "status",
+      device_id: "iphone-16-uuid",
+      platform: "ios",
+      state: "conflict",
+    });
+
+    h.engine.stop();
+  });
+
+  it("parses GET /api/plugin/devices with Bearer auth into typed DeviceSyncStatus entries", async () => {
+    const calls: HttpRequestOptions[] = [];
+    const api = new BrainApiClient(
+      () => makeSettings(),
+      async (req): Promise<HttpResponse> => {
+        calls.push(req);
+        const body = {
+          head_seq: 250,
+          total_files: 150,
+          devices: [
+            {
+              device_id: "vps-hub",
+              device_name: "vm-0-16-ubuntu",
+              platform: "linux",
+              role: "hub",
+              tailnet_ip: "100.80.220.71",
+              last_sync_seq: 250,
+              head_seq: 250,
+              synced_files: 150,
+              total_files: 150,
+              progress_pct: 100,
+              state: "synced",
+              pending_ops: 0,
+              app_version: "0.1.0",
+              is_tailscale_online: true,
+              is_ws_connected: false,
+              last_seen_at: "2026-12-06T12:00:00Z",
+              updated_at: "2026-12-06T12:00:00Z",
+            },
+            {
+              device_id: "mac-uuid",
+              device_name: "adityas-macbook-pro",
+              platform: "macos",
+              role: "client",
+              tailnet_ip: "100.80.220.10",
+              last_sync_seq: 250,
+              head_seq: 250,
+              synced_files: 150,
+              total_files: 150,
+              progress_pct: 100,
+              state: "synced",
+              pending_ops: 0,
+              app_version: "0.1.0",
+              is_tailscale_online: true,
+              is_ws_connected: true,
+              last_seen_at: "2026-12-06T12:00:00Z",
+              updated_at: "2026-12-06T12:00:00Z",
+            },
+            {
+              device_id: "android-uuid",
+              device_name: "aditya-s24",
+              platform: "android",
+              role: "client",
+              tailnet_ip: "100.80.220.12",
+              last_sync_seq: 200,
+              head_seq: 250,
+              synced_files: 120,
+              total_files: 150,
+              progress_pct: 80,
+              state: "syncing",
+              pending_ops: 30,
+              app_version: "0.1.0",
+              is_tailscale_online: true,
+              is_ws_connected: true,
+              last_seen_at: "2026-12-06T12:00:00Z",
+              updated_at: "2026-12-06T12:00:00Z",
+            },
+            {
+              device_id: "win-uuid",
+              device_name: "aditya-rtx-4070-super",
+              platform: "windows",
+              role: "client",
+              tailnet_ip: "100.80.220.11",
+              last_sync_seq: 250,
+              head_seq: 250,
+              synced_files: 150,
+              total_files: 150,
+              progress_pct: 100,
+              state: "synced",
+              pending_ops: 0,
+              app_version: null,
+              is_tailscale_online: true,
+              is_ws_connected: false,
+              last_seen_at: "2026-12-06T11:55:00Z",
+              updated_at: "2026-12-06T11:55:00Z",
+            },
+          ],
+        };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+    );
+
+    const res = await api.getDevices();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("GET");
+    expect(calls[0].url).toContain("/api/plugin/devices");
+    expect(calls[0].headers?.["Authorization"]).toBe("Bearer test-companion-token");
+
+    expect(res.head_seq).toBe(250);
+    expect(res.total_files).toBe(150);
+    expect(res.devices).toHaveLength(4);
+    expect(res.devices[0]).toMatchObject({
+      device_id: "vps-hub",
+      role: "hub",
+      platform: "linux",
+      progress_pct: 100,
+      state: "synced",
+    });
+    expect(res.devices[2]).toMatchObject({
+      device_id: "android-uuid",
+      device_name: "aditya-s24",
+      platform: "android",
+      progress_pct: 80,
+      synced_files: 120,
+      total_files: 150,
+      pending_ops: 30,
+      state: "syncing",
+      is_ws_connected: true,
+    });
   });
 });
 

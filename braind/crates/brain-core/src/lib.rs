@@ -9,7 +9,10 @@ pub mod sync_store;
 pub mod tree;
 
 pub use config::{AgentConfig, BrainConfig};
-pub use db::{AccessScope, BrainDb, SearchMode, SearchQuery};
+pub use db::{
+    AccessScope, BrainDb, DeviceSyncStatus, DeviceSyncUpsert, SearchMode, SearchQuery,
+    TailscalePeerUpsert,
+};
 pub use domain::{
     Actor, DomainEvent,
     frontmatter::{NoteFrontmatter, ParsedDocument},

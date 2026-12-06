@@ -32,10 +32,10 @@ use brain_core::{
     jev::{JevDecision, apply_triage_decision},
     parser::ofm::{parse_ofm, scrub_html_for_public},
     sync_store::{apply_unified_diff, sha256_hex},
-    tree::{TreeNodeView, generate_master_canvas},
+    tree::TreeNodeView,
 };
 
-use crate::auth::{SessionContext, zero_leak_not_found};
+use crate::auth::{SessionContext, auth_required_response, zero_leak_not_found};
 use crate::state::AppState;
 
 // --- Shared Helpers ---
@@ -248,6 +248,7 @@ pub async fn get_health(
         Json(serde_json::json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
+            "locked": false,
             "sync_seq": stats.as_ref().map(|s| s.latest_sync_seq).unwrap_or(0),
             "triage_count": stats.as_ref().map(|s| s.pending_triage).unwrap_or(0),
             "proposal_count": stats.as_ref().map(|s| s.open_proposals).unwrap_or(0),
@@ -257,8 +258,36 @@ pub async fn get_health(
         Json(serde_json::json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
+            "locked": true,
         }))
     }
+}
+
+pub fn build_devices_response(state: &AppState) -> Response {
+    let connected = state.connected_ws_device_ids();
+    match state.db.list_devices_with_progress(&connected) {
+        Ok((head_seq, total_files, devices)) => Json(serde_json::json!({
+            "head_seq": head_seq,
+            "total_files": total_files,
+            "devices": devices,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_devices(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    build_devices_response(&state)
 }
 
 #[derive(Deserialize)]
@@ -274,6 +303,9 @@ pub async fn get_notes(
     axum::Extension(session): axum::Extension<SessionContext>,
     Query(q): Query<ListNotesQuery>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let scope = scope_for(&session);
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let offset = q.offset.unwrap_or(0);
@@ -309,6 +341,9 @@ pub async fn get_note_by_slug(
     axum::Extension(session): axum::Extension<SessionContext>,
     Path(slug): Path<String>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let scope = scope_for(&session);
     match state.db.get_note_by_slug(&slug, &scope) {
         Ok(Some(rec)) => Json(build_note_detail_json(&state, &rec, session.is_owner)).into_response(),
@@ -334,7 +369,7 @@ pub async fn put_note_by_slug(
     Json(payload): Json<UpdateNoteRequest>,
 ) -> Response {
     if !session.is_owner {
-        return zero_leak_not_found();
+        return auth_required_response();
     }
 
     let Ok(Some(existing)) = state.db.get_note_by_slug(&slug, &AccessScope::Owner) else {
@@ -446,7 +481,7 @@ pub async fn post_create_note(
     Json(payload): Json<CreateNoteRequest>,
 ) -> Response {
     if !session.is_owner {
-        return zero_leak_not_found();
+        return auth_required_response();
     }
 
     let folder = payload
@@ -567,6 +602,9 @@ pub async fn get_tree(
     axum::Extension(session): axum::Extension<SessionContext>,
     Query(q): Query<TreeQuery>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let scope = scope_for(&session);
     let taxonomy = state.taxonomy_snapshot();
     let Ok(tree) = state
@@ -614,6 +652,9 @@ pub async fn get_graph(
     axum::Extension(session): axum::Extension<SessionContext>,
     Query(q): Query<GraphQuery>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let scope = scope_for(&session);
     let Ok(graph) = state.db.get_graph(&scope, q.domain.as_deref()) else {
         return (
@@ -670,6 +711,9 @@ pub async fn get_canvases(
     State(state): State<Arc<AppState>>,
     axum::Extension(session): axum::Extension<SessionContext>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let canvas_dir = state.config.vault_dir.join("60-Canvases");
     let mut list = Vec::new();
 
@@ -732,27 +776,8 @@ pub async fn get_canvas_by_slug(
     axum::Extension(session): axum::Extension<SessionContext>,
     Path(slug): Path<String>,
 ) -> Response {
-    // Public visitors get a strictly public-filtered Knowledge Tree canvas projection (zero private leakage!)
     if !session.is_owner {
-        if slug != "knowledge-tree" {
-            return zero_leak_not_found();
-        }
-        let taxonomy = state.taxonomy_snapshot();
-        let Ok(public_tree) = state
-            .db
-            .get_tree(&taxonomy, &AccessScope::Public, None, None)
-        else {
-            return zero_leak_not_found();
-        };
-        let doc = generate_master_canvas(&public_tree);
-        return Json(serde_json::json!({
-            "slug": "knowledge-tree",
-            "title": "Knowledge Tree",
-            "rel_path": "60-Canvases/Knowledge Tree.canvas",
-            "nodes": doc.nodes,
-            "edges": doc.edges,
-        }))
-        .into_response();
+        return auth_required_response();
     }
 
     let canvas_dir = state.config.vault_dir.join("60-Canvases");
@@ -817,6 +842,9 @@ pub async fn get_search(
     axum::Extension(session): axum::Extension<SessionContext>,
     Query(params): Query<SearchParams>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let q_str = params.q.unwrap_or_default();
     if q_str.trim().is_empty() {
         return Json(serde_json::json!({ "hits": [] })).into_response();
@@ -882,8 +910,12 @@ pub async fn get_search(
 
 pub async fn get_asset(
     State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
     Path(asset_path): Path<String>,
 ) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let Ok(clean) = brain_core::SyncStore::sanitize_rel_path(&asset_path) else {
         return zero_leak_not_found();
     };
@@ -917,31 +949,44 @@ pub async fn get_asset(
 pub async fn get_events_sse(
     State(state): State<Arc<AppState>>,
     axum::Extension(session): axum::Extension<SessionContext>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let is_owner = session.is_owner;
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let env = msg.ok()?;
-        if !is_owner && !env.public_safe {
-            return None;
-        }
-        let data = serde_json::json!({
-            "type": env.event_type,
-            "timestamp": env.timestamp,
-            "payload": env.payload,
-        })
-        .to_string();
-        Some(Ok(Event::default()
-            .id(env.id)
-            .event(env.event_type)
-            .data(data)))
-    });
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(BroadcastStream::new(rx).filter_map(move |msg| {
+            let env = msg.ok()?;
+            let data = if env.event_type == "device_sync_updated" {
+                let device = env.payload.get("device").cloned().unwrap_or(Value::Null);
+                serde_json::json!({
+                    "type": env.event_type,
+                    "timestamp": env.timestamp,
+                    "device": device,
+                    "payload": env.payload,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "type": env.event_type,
+                    "timestamp": env.timestamp,
+                    "payload": env.payload,
+                })
+                .to_string()
+            };
+            Some(Ok(Event::default()
+                .id(env.id)
+                .event(env.event_type)
+                .data(data)))
+        }));
 
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(20))
-            .text("ping"),
-    )
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("ping"),
+        )
+        .into_response()
 }
 
 // --- Owner Studio Endpoints (STRICT 404 when !session.is_owner) ---

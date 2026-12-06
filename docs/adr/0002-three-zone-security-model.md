@@ -1,6 +1,6 @@
 # ADR-0002: Three-Zone Security Model & Default-Deny Privacy Boundaries
 
-- **Status:** Accepted (Folder-to-Agent ACL matrix open in Round 2)
+- **Status:** Accepted — Amended by [ADR-0013](0013-full-vault-lock-and-password-passkey-auth.md) (Full Vault Lock Gate on `https://notes.adityahimaone.space` gates all web content behind owner auth; `vault-only` airgap & internal `zone` classification preserved)
 - **Date:** 2026-12-06
 - **Deciders:** Aditya Himawan
 

@@ -1,6 +1,18 @@
+export type DevicePlatform = "macos" | "windows" | "ios" | "android" | "linux";
+
+export type DeviceRole = "hub" | "client";
+
+export type DeviceSyncState =
+  | "synced"
+  | "syncing"
+  | "behind"
+  | "offline"
+  | "conflict";
+
 export interface BrainCompanionSettings {
   serverUrl: string;
   bearerToken: string;
+  deviceId: string;
   deviceName: string;
   autoSync: boolean;
   syncIntervalSec: number;
@@ -24,6 +36,7 @@ export const DEFAULT_EXCLUDED_PREFIXES = [
 export const DEFAULT_SETTINGS: BrainCompanionSettings = {
   serverUrl: "https://brain-vps.tailnet.ts.net:8787",
   bearerToken: "",
+  deviceId: "",
   deviceName: "obsidian-device",
   autoSync: true,
   syncIntervalSec: 60,
@@ -79,6 +92,20 @@ export type ClientWsFrame =
       token: string;
       device: string;
       since: number;
+      device_id?: string;
+      platform?: DevicePlatform;
+    }
+  | {
+      type: "status";
+      device_id: string;
+      device_name: string;
+      platform: DevicePlatform;
+      last_sync_seq: number;
+      synced_files: number;
+      total_files: number;
+      pending_ops: number;
+      state: DeviceSyncState;
+      app_version: string;
     }
   | {
       type: "push";
@@ -218,4 +245,30 @@ export interface TreeRebuildResponse {
   ok?: boolean;
   canvases_written?: string[];
   message?: string;
+}
+
+export interface DeviceSyncStatus {
+  device_id: string;
+  device_name: string;
+  platform: DevicePlatform;
+  role: DeviceRole;
+  tailnet_ip: string | null;
+  last_sync_seq: number;
+  head_seq: number;
+  synced_files: number;
+  total_files: number;
+  progress_pct: number;
+  state: DeviceSyncState;
+  pending_ops: number;
+  app_version: string | null;
+  is_tailscale_online: boolean;
+  is_ws_connected: boolean;
+  last_seen_at: string;
+  updated_at: string;
+}
+
+export interface DevicesSyncResponse {
+  head_seq: number;
+  total_files: number;
+  devices: DeviceSyncStatus[];
 }

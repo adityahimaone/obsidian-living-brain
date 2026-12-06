@@ -6,7 +6,9 @@
 #
 # Secret hygiene:
 #   Prefer keeping secrets in /etc/braind/braind.env (loaded by braind.service):
-#     JEV_API_KEY, EMBEDDING_API_KEY, BRAIN_SESSION_SECRET, BRAIN_OWNER_DEV_TOKEN
+#     JEV_API_KEY, EMBEDDING_API_KEY, BRAIN_SESSION_SECRET,
+#     BRAIN_OWNER_PASSWORD_HASH, BRAIN_WEBAUTHN_RP_ID, BRAIN_WEBAUTHN_RP_ORIGIN,
+#     BRAIN_OWNER_DEV_TOKEN
 #   Environment variables automatically override values in this file.
 #   Never commit a populated braind.toml to Git.
 # ==============================================================================
@@ -29,15 +31,16 @@ taxonomy_path = "/srv/brain/vault/_system/taxonomy.yaml"
 git_debounce_secs = 300
 
 # ------------------------------------------------------------------------------
-# 2. Dual-Plane Network Listeners (ADR-0011 & ADR-0012)
+# 2. Dual-Plane Network Listeners (ADR-0011, ADR-0012 & ADR-0013)
 # ------------------------------------------------------------------------------
-# Public Web Plane (Public Garden + Owner Passkey/OAuth Portal).
-# Terminates TLS 1.3 directly via rustls using a 15-year Cloudflare Origin Cert.
+# Public Web Plane (Full Vault Lock Gate + Owner Password/Passkey Portal).
+# Terminates TLS 1.3 directly via rustls using a 15-year Cloudflare Origin Cert
+# (or binds 127.0.0.1:8080 behind a local reverse proxy like Caddy).
 # Protected by UFW: allow :443 ONLY from Cloudflare IP ranges + tailscale0.
 public_listen = "0.0.0.0:443"
 
-# Canonical public origin used for WebAuthn RP origin & OpenGraph URLs.
-public_origin = "https://brain.yourdomain.com"
+# Canonical public origin used for WebAuthn RP origin & authenticated SSR URLs.
+public_origin = "https://notes.adityahimaone.space"
 
 # Private Tailnet Plane (Native WSS Sync + Streamable HTTP MCP + Companion API).
 # Replace 100.64.0.10 with your VPS Tailscale IPv4 (`tailscale ip -4`).
@@ -76,18 +79,29 @@ jev_dry_run = false
 # embedding_api_key = ""
 
 # ------------------------------------------------------------------------------
-# 5. Owner Authentication (Single-Owner Passkey / OAuth / Dev Fallback)
+# 5. Owner Authentication (Full Vault Lock Gate — ADR-0013)
 # ------------------------------------------------------------------------------
-# Owner email pinned for Passkey WebAuthn & optional OAuth verification.
+# Owner email pinned for WebAuthn Passkey identity & session display.
 owner_email = "owner@yourdomain.com"
+
+# Argon2id PHC password hash for rate-limited POST /api/auth/login (and Passkey fallback).
+# Generate cleanly with: `braind hash-password`
+# Env override: BRAIN_OWNER_PASSWORD_HASH
+owner_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$REPLACE_WITH_OUTPUT_OF_BRAIND_HASH_PASSWORD"
+
+# Cryptographic WebAuthn Relying Party ID & Origin (`webauthn-rs`).
+# Defaults to the host & URL of `public_origin` if omitted.
+# Env overrides: BRAIN_WEBAUTHN_RP_ID, BRAIN_WEBAUTHN_RP_ORIGIN
+webauthn_rp_id = "notes.adityahimaone.space"
+webauthn_rp_origin = "https://notes.adityahimaone.space"
 
 # HMAC-SHA256 signing key for HttpOnly session cookies.
 # REQUIRED in production: generate with `openssl rand -hex 32` (or set BRAIN_SESSION_SECRET).
 session_secret = "REPLACE_WITH_64_HEX_SESSION_SECRET"
 
 # Optional bootstrap/dev login token (generate with `openssl rand -hex 32`).
-# Remove or leave unset in production once your Passkey (Touch ID / Face ID) is enrolled!
-owner_dev_token = "REPLACE_WITH_64_HEX_BOOTSTRAP_TOKEN"
+# Leave unset/commented out in production — use owner_password_hash + WebAuthn Passkeys!
+# owner_dev_token = "REPLACE_WITH_64_HEX_BOOTSTRAP_TOKEN"
 
 # ------------------------------------------------------------------------------
 # 6. Agent & Companion ACL Registry (ADR-0005 & ADR-0011)

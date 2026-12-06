@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { colorForDomain } from '@/lib/format';
 import { useRouter } from '@/lib/router';
+import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type { GraphEdge, GraphNode } from '@/types/brain';
-import { IconMaximize } from '@/components/Icons';
+import { DitherBackdrop, DitherSkeleton } from '@/components/DitherSurface';
+import { UiButton, UiTooltip } from '@/components/ui';
+import { IconMaximize, IconMinus, IconPlus } from '@/components/Icons';
 
 interface SimNode extends GraphNode {
   x: number;
@@ -15,9 +18,13 @@ interface SimNode extends GraphNode {
   colorResolved: string;
 }
 
+const MIN_SCALE = 0.25;
+const MAX_SCALE = 3.5;
+
 export default function GraphPage() {
   const { auth, theme, dataVersion } = useBrain();
   const { navigate } = useRouter();
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [rawNodes, setRawNodes] = useState<GraphNode[]>([]);
@@ -26,6 +33,7 @@ export default function GraphPage() {
   const [authorFilter, setAuthorFilter] = useState<'all' | 'human' | 'agent'>('all');
   const [searchText, setSearchText] = useState('');
   const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null);
+  const [zoomPct, setZoomPct] = useState(100);
 
   // Camera & interactive simulation refs (mutated at 60 FPS without React re-renders)
   const simNodesRef = useRef<SimNode[]>([]);
@@ -34,6 +42,42 @@ export default function GraphPage() {
   const dragNodeRef = useRef<SimNode | null>(null);
   const panStartRef = useRef<{ x: number; y: number; camX: number; camY: number } | null>(null);
   const didMoveRef = useRef(false);
+
+  const zoomAtPoint = useCallback((factor: number, clientX: number, clientY: number) => {
+    const el = canvasRef.current ?? stageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cam = camRef.current;
+    const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, cam.scale * factor));
+    const localX = clientX - rect.left - rect.width / 2;
+    const localY = clientY - rect.top - rect.height / 2;
+    const wx = (localX - cam.x) / cam.scale;
+    const wy = (localY - cam.y) / cam.scale;
+    cam.x = localX - wx * nextScale;
+    cam.y = localY - wy * nextScale;
+    cam.scale = nextScale;
+    setZoomPct(Math.round(nextScale * 100));
+  }, []);
+
+  const zoomCenter = useCallback(
+    (factor: number) => {
+      const el = canvasRef.current ?? stageRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      zoomAtPoint(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    },
+    [zoomAtPoint],
+  );
+
+  const handlePan = useCallback((dx: number, dy: number) => {
+    camRef.current.x += dx;
+    camRef.current.y += dy;
+  }, []);
+
+  useViewportZoomGuard(stageRef, {
+    onZoom: zoomAtPoint,
+    onPan: handlePan,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -98,7 +142,6 @@ export default function GraphPage() {
       degreeMap.set(e.target, (degreeMap.get(e.target) ?? 0) + 1);
     }
 
-    // Seed initial circle layout
     const count = Math.max(1, filtered.nodes.length);
     const spread = Math.min(320, 75 + Math.sqrt(count) * 34);
     const simNodes: SimNode[] = filtered.nodes.map((n, i) => {
@@ -148,7 +191,6 @@ export default function GraphPage() {
       const repel = 1850;
       for (let i = 0; i < nLen; i++) {
         const a = simNodes[i];
-        // Centering gravity
         a.vx -= a.x * 0.0022;
         a.vy -= a.y * 0.0022;
         for (let j = i + 1; j < nLen; j++) {
@@ -167,7 +209,6 @@ export default function GraphPage() {
         }
       }
 
-      // Spring attraction along edges
       for (const { source, target } of resolvedEdges) {
         const dx = target.x - source.x;
         const dy = target.y - source.y;
@@ -213,11 +254,9 @@ export default function GraphPage() {
       const edgeHighlight = theme === 'dark' ? 'rgba(96,165,250,0.82)' : 'rgba(29,78,216,0.72)';
       const labelInk = theme === 'dark' ? '#f1efe9' : '#161614';
 
-      // Draw edges
       for (const { edge, source, target } of resolvedEdges) {
         const isActive =
-          !neighborSet ||
-          (source.id === hoveredId || target.id === hoveredId);
+          !neighborSet || source.id === hoveredId || target.id === hoveredId;
         ctx.beginPath();
         ctx.moveTo(source.x, source.y);
         ctx.lineTo(target.x, target.y);
@@ -233,7 +272,6 @@ export default function GraphPage() {
       }
       ctx.setLineDash([]);
 
-      // Draw nodes
       for (const n of simNodes) {
         const matchesSearch =
           !q ||
@@ -248,7 +286,6 @@ export default function GraphPage() {
         ctx.fillStyle = n.colorResolved;
         ctx.fill();
 
-        // Agent ring indicator
         if (n.author_type === 'agent') {
           ctx.beginPath();
           ctx.arc(n.x, n.y, n.radius + 3, 0, Math.PI * 2);
@@ -310,6 +347,7 @@ export default function GraphPage() {
 
   const resetCamera = () => {
     camRef.current = { x: 0, y: 0, scale: 1 };
+    setZoomPct(100);
   };
 
   return (
@@ -322,14 +360,14 @@ export default function GraphPage() {
           </span>
           <div style={{ display: 'flex', gap: 4 }}>
             {(['all', 'human', 'agent'] as const).map((f) => (
-              <button
+              <UiButton
                 key={f}
-                type="button"
-                className={`btn btn-sm ${authorFilter === f ? 'btn-primary' : ''}`}
+                size="sm"
+                variant={authorFilter === f ? 'primary' : 'default'}
                 onClick={() => setAuthorFilter(f)}
               >
                 {f[0].toUpperCase() + f.slice(1)}
-              </button>
+              </UiButton>
             ))}
           </div>
         </div>
@@ -338,25 +376,68 @@ export default function GraphPage() {
           <input
             type="search"
             className="input-field"
-            style={{ width: 220, height: 28, padding: '0 8px', fontSize: 12.5 }}
+            style={{ width: 200, height: 28, padding: '0 8px', fontSize: 12.5 }}
             placeholder="Highlight node or domain..."
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
+            aria-label="Highlight graph node or domain"
           />
-          <button type="button" className="btn btn-sm" onClick={resetCamera}>
-            <IconMaximize size={13} />
-            <span>Center</span>
-          </button>
+
+          <div className="zoom-toolbar" role="group" aria-label="Graph zoom controls">
+            <UiTooltip label="Zoom out">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(0.84)}
+                aria-label="Zoom out"
+              >
+                <IconMinus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <span className="zoom-pct mono tabular" data-zoom-pct={zoomPct}>
+              {zoomPct}%
+            </span>
+            <UiTooltip label="Zoom in">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(1.2)}
+                aria-label="Zoom in"
+              >
+                <IconPlus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <UiTooltip label="Fit graph to viewport">
+              <UiButton size="sm" className="zoom-tool-btn" onClick={resetCamera}>
+                <IconMaximize size={12} />
+                <span>Fit</span>
+              </UiButton>
+            </UiTooltip>
+          </div>
         </div>
       </div>
 
-      <div className="stage-canvas-wrap">
+      <div ref={stageRef} className="stage-canvas-wrap stage-viewport-guard">
+        <DitherBackdrop level={0.07} cell={4} />
+
         {loading && rawNodes.length === 0 ? (
-          <div className="empty-state">Loading graph topology...</div>
+          <div className="empty-state" style={{ position: 'relative', zIndex: 2, maxWidth: 340, margin: '48px auto' }}>
+            <DitherSkeleton height={14} width="65%" />
+            <div style={{ height: 10 }} />
+            <DitherSkeleton height={10} width="90%" />
+          </div>
         ) : (
           <canvas
             ref={canvasRef}
-            style={{ width: '100%', height: '100%', display: 'block', cursor: hoveredNode ? 'pointer' : 'grab' }}
+            className="stage-interactive-surface"
+            style={{
+              position: 'relative',
+              zIndex: 1,
+              width: '100%',
+              height: '100%',
+              display: 'block',
+              cursor: hoveredNode ? 'pointer' : 'grab',
+            }}
             onPointerDown={(e) => {
               didMoveRef.current = false;
               const hit = hitTest(e.clientX, e.clientY);
@@ -408,15 +489,10 @@ export default function GraphPage() {
               hoverIdRef.current = null;
               setHoveredNode(null);
             }}
-            onWheel={(e) => {
-              e.preventDefault();
-              const factor = e.deltaY < 0 ? 1.1 : 0.91;
-              camRef.current.scale = Math.max(0.25, Math.min(3.5, camRef.current.scale * factor));
-            }}
           />
         )}
 
-        <div className="stage-overlay-card" style={{ top: 14, left: 14, maxWidth: 220 }}>
+        <div className="stage-overlay-card" style={{ top: 14, left: 14, maxWidth: 220, zIndex: 5 }}>
           <div className="eyebrow" style={{ marginBottom: 6 }}>
             Domain Legend
           </div>
@@ -424,7 +500,13 @@ export default function GraphPage() {
             {domainLegend.map((d) => (
               <div
                 key={d.domain}
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12 }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  fontSize: 12,
+                }}
               >
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span className="domain-dot" style={{ background: d.color }} />
@@ -439,7 +521,7 @@ export default function GraphPage() {
         </div>
 
         {hoveredNode && (
-          <div className="stage-overlay-card" style={{ bottom: 14, right: 14, maxWidth: 300 }}>
+          <div className="stage-overlay-card" style={{ bottom: 14, right: 14, maxWidth: 300, zIndex: 5 }}>
             <div className="eyebrow" style={{ marginBottom: 2 }}>
               1-Hop Neighborhood Isolated
             </div>

@@ -1,6 +1,10 @@
 import {
   BrainCompanionSettings,
   ConflictFork,
+  DeviceRole,
+  DeviceSyncState,
+  DeviceSyncStatus,
+  DevicesSyncResponse,
   HealthResponse,
   JevCandidate,
   JevClassifyResult,
@@ -11,7 +15,7 @@ import {
   TriageDecisionAction,
   TriageItem,
 } from "./types";
-import { normalizeHttpUrl } from "./utils";
+import { normalizeHttpUrl, normalizePlatform } from "./utils";
 
 export interface HttpRequestOptions {
   url: string;
@@ -272,6 +276,21 @@ export class BrainApiClient {
       {}
     );
   }
+
+  async getDevices(): Promise<DevicesSyncResponse> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      "GET",
+      "/api/plugin/devices"
+    );
+    const headSeq = Number(raw.head_seq ?? 0) || 0;
+    const totalFiles = Number(raw.total_files ?? 0) || 0;
+    const rawDevices = extractArray(raw, ["devices", "items", "data"]);
+    return {
+      head_seq: headSeq,
+      total_files: totalFiles,
+      devices: rawDevices.map((d) => normalizeDeviceStatus(d, headSeq, totalFiles)),
+    };
+  }
 }
 
 function extractArray(raw: unknown, keys: string[]): Record<string, unknown>[] {
@@ -402,5 +421,58 @@ function normalizeConflict(raw: Record<string, unknown>): ConflictFork {
       typeof raw.created_at === "string" ? raw.created_at : undefined,
     resolved_at:
       typeof raw.resolved_at === "string" ? raw.resolved_at : null,
+  };
+}
+
+function normalizeDeviceRole(raw: unknown): DeviceRole {
+  return String(raw ?? "").toLowerCase() === "hub" ? "hub" : "client";
+}
+
+function normalizeDeviceSyncState(raw: unknown): DeviceSyncState {
+  const val = String(raw ?? "").toLowerCase();
+  if (
+    val === "synced" ||
+    val === "syncing" ||
+    val === "behind" ||
+    val === "offline" ||
+    val === "conflict"
+  ) {
+    return val;
+  }
+  return "offline";
+}
+
+function normalizeDeviceStatus(
+  raw: Record<string, unknown>,
+  fallbackHeadSeq: number,
+  fallbackTotalFiles: number
+): DeviceSyncStatus {
+  const headSeq =
+    typeof raw.head_seq === "number" ? raw.head_seq : fallbackHeadSeq;
+  const totalFiles =
+    typeof raw.total_files === "number" ? raw.total_files : fallbackTotalFiles;
+  const rawPct = Number(raw.progress_pct ?? 0);
+  const progressPct = Number.isFinite(rawPct)
+    ? Math.max(0, Math.min(100, Math.round(rawPct)))
+    : 0;
+
+  return {
+    device_id: String(raw.device_id ?? raw.id ?? ""),
+    device_name: String(raw.device_name ?? raw.name ?? "unknown-device"),
+    platform: normalizePlatform(raw.platform),
+    role: normalizeDeviceRole(raw.role),
+    tailnet_ip: typeof raw.tailnet_ip === "string" ? raw.tailnet_ip : null,
+    last_sync_seq: Number(raw.last_sync_seq ?? 0) || 0,
+    head_seq: headSeq,
+    synced_files: Number(raw.synced_files ?? 0) || 0,
+    total_files: totalFiles,
+    progress_pct: progressPct,
+    state: normalizeDeviceSyncState(raw.state),
+    pending_ops: Number(raw.pending_ops ?? 0) || 0,
+    app_version: typeof raw.app_version === "string" ? raw.app_version : null,
+    is_tailscale_online: Boolean(raw.is_tailscale_online),
+    is_ws_connected: Boolean(raw.is_ws_connected),
+    last_seen_at: String(raw.last_seen_at ?? ""),
+    updated_at: String(raw.updated_at ?? raw.last_seen_at ?? ""),
   };
 }

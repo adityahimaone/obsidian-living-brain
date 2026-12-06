@@ -1,10 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { useBrain } from '@/context/BrainContext';
 import { colorForDomain, maturityLabel } from '@/lib/format';
 import { Link } from '@/lib/router';
+import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type { KnowledgeTreeNode } from '@/types/brain';
-import { IconFile, IconGlobe, IconLock, IconMaximize, IconX } from '@/components/Icons';
+import { DitherBackdrop } from '@/components/DitherSurface';
+import { UiButton, UiTooltip } from '@/components/ui';
+import {
+  IconFile,
+  IconGlobe,
+  IconLock,
+  IconMaximize,
+  IconMinus,
+  IconPlus,
+  IconX,
+} from '@/components/Icons';
 
 type TreeLayoutMode = 'horizontal' | 'radial';
 
@@ -30,12 +41,44 @@ function maturityHeatStroke(score: number | null): string {
 
 export default function TreeExplorerPage() {
   const { tree, theme } = useBrain();
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const [layoutMode, setLayoutMode] = useState<TreeLayoutMode>('horizontal');
   const [collapsedIds, setCollapsedIds] = useState<Record<string, boolean>>({});
   const [facetHighlight, setFacetHighlight] = useState<string>('');
   const [selectedNode, setSelectedNode] = useState<KnowledgeTreeNode | null>(null);
+  const [zoomPct, setZoomPct] = useState(95);
+
+  const handleGuardedZoom = useCallback((factor: number, clientX: number, clientY: number) => {
+    const svgEl = svgRef.current;
+    const zoom = zoomRef.current;
+    if (!svgEl || !zoom) return;
+    const rect = svgEl.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    d3.select(svgEl).call(zoom.scaleBy, factor, [localX, localY]);
+  }, []);
+
+  const handleGuardedPan = useCallback((dx: number, dy: number) => {
+    const svgEl = svgRef.current;
+    const zoom = zoomRef.current;
+    if (!svgEl || !zoom) return;
+    const t = d3.zoomTransform(svgEl);
+    d3.select(svgEl).call(zoom.translateBy, dx / t.k, dy / t.k);
+  }, []);
+
+  useViewportZoomGuard(stageRef, {
+    onZoom: handleGuardedZoom,
+    onPan: handleGuardedPan,
+  });
+
+  const zoomCenter = useCallback((factor: number) => {
+    const svgEl = svgRef.current;
+    const zoom = zoomRef.current;
+    if (!svgEl || !zoom) return;
+    d3.select(svgEl).transition().duration(160).call(zoom.scaleBy, factor);
+  }, []);
 
   const hierarchyData = useMemo<HierarchyDatum | null>(() => {
     if (!tree) return null;
@@ -92,9 +135,11 @@ export default function TreeExplorerPage() {
       .scaleExtent([0.35, 3])
       .on('zoom', (event) => {
         g.attr('transform', event.transform.toString());
+        setZoomPct(Math.round(event.transform.k * 100));
       });
     zoomRef.current = zoom;
-    svg.call(zoom);
+    // Let D3 handle drag panning, while useViewportZoomGuard owns wheel + pinch + Safari gestures cleanly
+    svg.call(zoom).on('wheel.zoom', null);
 
     const root = d3.hierarchy<HierarchyDatum>(hierarchyData);
     const inkColor = theme === 'dark' ? '#f1efe9' : '#161614';
@@ -139,7 +184,6 @@ export default function TreeExplorerPage() {
           }
         });
 
-      // Maturity heat ring
       nodeG
         .append('circle')
         .attr('r', (d) => Math.min(18, 9 + Math.sqrt(d.data.note_count) * 1.8))
@@ -150,7 +194,6 @@ export default function TreeExplorerPage() {
           facetHighlight && d.data.id.includes(facetHighlight) ? '4 2' : null,
         );
 
-      // Core node circle
       nodeG
         .append('circle')
         .attr('r', (d) => Math.min(14, 6 + Math.sqrt(d.data.note_count) * 1.5))
@@ -257,7 +300,7 @@ export default function TreeExplorerPage() {
     const rect = svgEl.getBoundingClientRect();
     d3.select(svgEl)
       .transition()
-      .duration(260)
+      .duration(220)
       .call(
         zoomRef.current.transform,
         layoutMode === 'horizontal'
@@ -273,27 +316,27 @@ export default function TreeExplorerPage() {
           <strong style={{ fontSize: 14 }}>Knowledge Tree Explorer</strong>
           <span className="pill tabular">{tree ? `${tree.total_notes} notes` : 'Loading...'}</span>
           <div style={{ display: 'flex', gap: 4 }}>
-            <button
-              type="button"
-              className={`btn btn-sm ${layoutMode === 'horizontal' ? 'btn-primary' : ''}`}
+            <UiButton
+              size="sm"
+              variant={layoutMode === 'horizontal' ? 'primary' : 'default'}
               onClick={() => setLayoutMode('horizontal')}
             >
               Horizontal
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm ${layoutMode === 'radial' ? 'btn-primary' : ''}`}
+            </UiButton>
+            <UiButton
+              size="sm"
+              variant={layoutMode === 'radial' ? 'primary' : 'default'}
               onClick={() => setLayoutMode('radial')}
             >
               Radial
-            </button>
+            </UiButton>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <select
             className="input-field"
-            style={{ width: 210, height: 28, padding: '0 8px', fontSize: 12 }}
+            style={{ width: 190, height: 28, padding: '0 8px', fontSize: 12 }}
             value={facetHighlight}
             onChange={(e) => setFacetHighlight(e.target.value)}
             aria-label="Highlight multi-axis facet"
@@ -305,34 +348,72 @@ export default function TreeExplorerPage() {
               </option>
             ))}
           </select>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setCollapsedIds({})}
-          >
+          <UiButton size="sm" onClick={() => setCollapsedIds({})}>
             Expand All
-          </button>
-          <button type="button" className="btn btn-sm" onClick={resetZoom}>
-            <IconMaximize size={13} />
-            <span>Reset View</span>
-          </button>
+          </UiButton>
+
+          <div className="zoom-toolbar" role="group" aria-label="Tree zoom controls">
+            <UiTooltip label="Zoom out">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(0.84)}
+                aria-label="Zoom out"
+              >
+                <IconMinus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <span className="zoom-pct mono tabular" data-zoom-pct={zoomPct}>
+              {zoomPct}%
+            </span>
+            <UiTooltip label="Zoom in">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(1.2)}
+                aria-label="Zoom in"
+              >
+                <IconPlus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <UiTooltip label="Fit tree to viewport">
+              <UiButton size="sm" className="zoom-tool-btn" onClick={resetZoom}>
+                <IconMaximize size={12} />
+                <span>Fit</span>
+              </UiButton>
+            </UiTooltip>
+          </div>
         </div>
       </div>
 
-      <div className="stage-canvas-wrap">
-        <svg ref={svgRef} style={{ width: '100%', height: '100%', display: 'block' }} />
+      <div ref={stageRef} className="stage-canvas-wrap stage-viewport-guard">
+        <DitherBackdrop level={0.05} cell={4} />
+        <svg
+          ref={svgRef}
+          className="stage-interactive-surface"
+          style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%', display: 'block' }}
+        />
 
         <div
           className="stage-overlay-card"
-          style={{ bottom: 14, left: 14, fontSize: 11.5, color: 'var(--ink-2)' }}
+          style={{ bottom: 14, left: 14, fontSize: 11.5, color: 'var(--ink-2)', zIndex: 5 }}
         >
-          <div className="mono" style={{ fontSize: 10.5, marginBottom: 4, color: 'var(--ink-3)' }}>
+          <div className="mono" style={{ fontSize: 10.5, marginBottom: 6, color: 'var(--ink-3)' }}>
             MATURITY HEAT RINGS · CLICK NODE TO INSPECT · DOUBLE-CLICK TO COLLAPSE
           </div>
-          <div style={{ display: 'flex', gap: 10 }}>
-            <span>● Green ≥ 4.2 Canonical</span>
-            <span>● Blue ≥ 3.2 Evergreen</span>
-            <span>● Amber ≥ 2.0 Draft</span>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="domain-dot" style={{ background: '#15803d' }} />
+              Green ≥ 4.2 Canonical
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="domain-dot" style={{ background: '#2563eb' }} />
+              Blue ≥ 3.2 Evergreen
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span className="domain-dot" style={{ background: '#d97706' }} />
+              Amber ≥ 2.0 Draft
+            </span>
           </div>
         </div>
 
@@ -348,14 +429,13 @@ export default function TreeExplorerPage() {
                   {selectedNode.label}
                 </strong>
               </div>
-              <button
-                type="button"
-                className="icon-btn"
+              <UiButton
+                size="icon"
                 onClick={() => setSelectedNode(null)}
                 aria-label="Close branch drawer"
               >
                 <IconX size={14} />
-              </button>
+              </UiButton>
             </div>
             <div style={{ padding: 14, overflowY: 'auto', flex: 1 }}>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-3)', marginBottom: 8 }}>

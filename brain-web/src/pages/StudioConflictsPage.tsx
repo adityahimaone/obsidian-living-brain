@@ -3,13 +3,15 @@ import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { formatRelativeTime } from '@/lib/format';
 import type { ConflictFork } from '@/types/brain';
+import { DitherSkeleton } from '@/components/DitherSurface';
+import { UiButton, UiTabs, UiTabsList, UiTabsPanel, UiTabsTab } from '@/components/ui';
 import { IconAlert, IconCheck } from '@/components/Icons';
 
 export default function StudioConflictsPage() {
   const { auth, dataVersion, pushToast, bumpDataVersion } = useBrain();
   const [conflicts, setConflicts] = useState<ConflictFork[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [customMode, setCustomMode] = useState(false);
+  const [activeTab, setActiveTab] = useState<'compare' | 'merge'>('compare');
   const [mergedDraft, setMergedDraft] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -23,9 +25,7 @@ export default function StudioConflictsPage() {
     try {
       const list = await brainApi.listConflicts();
       setConflicts(list);
-      setSelectedId((prev) =>
-        list.some((c) => c.id === prev) ? prev : list[0]?.id ?? null,
-      );
+      setSelectedId((prev) => (list.some((c) => c.id === prev) ? prev : list[0]?.id ?? null));
     } finally {
       setLoading(false);
     }
@@ -38,7 +38,7 @@ export default function StudioConflictsPage() {
   const active = conflicts.find((c) => c.id === selectedId) ?? conflicts[0] ?? null;
 
   useEffect(() => {
-    setCustomMode(false);
+    setActiveTab('compare');
     setMergedDraft(active?.main_content ?? '');
   }, [active?.id, active?.main_content]);
 
@@ -97,7 +97,10 @@ export default function StudioConflictsPage() {
       </div>
 
       {loading ? (
-        <div className="panel empty-state">Loading conflict forks...</div>
+        <div className="panel" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <DitherSkeleton height={16} width="40%" />
+          <DitherSkeleton height={96} width="100%" />
+        </div>
       ) : conflicts.length === 0 ? (
         <div className="panel empty-state">
           <IconCheck size={20} />
@@ -111,15 +114,15 @@ export default function StudioConflictsPage() {
           {conflicts.length > 1 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {conflicts.map((c) => (
-                <button
+                <UiButton
                   key={c.id}
-                  type="button"
-                  className={`btn btn-sm ${active?.id === c.id ? 'btn-primary' : ''}`}
+                  size="sm"
+                  variant={active?.id === c.id ? 'primary' : 'default'}
                   onClick={() => setSelectedId(c.id)}
                 >
                   <IconAlert size={12} />
                   <span>{c.original_path}</span>
-                </button>
+                </UiButton>
               ))}
             </div>
           )}
@@ -150,87 +153,87 @@ export default function StudioConflictsPage() {
                 </div>
 
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
+                  <UiButton
+                    variant="primary"
+                    size="sm"
                     disabled={busy}
                     onClick={() => void resolve('keep_main')}
                   >
                     Keep Main
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
+                  </UiButton>
+                  <UiButton
+                    size="sm"
                     disabled={busy}
                     onClick={() => void resolve('keep_fork')}
                   >
                     Keep Fork
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${customMode ? 'btn-accent' : ''}`}
-                    onClick={() => setCustomMode((m) => !m)}
-                  >
-                    {customMode ? 'Hide Custom Merge' : 'Custom Merge'}
-                  </button>
+                  </UiButton>
                 </div>
               </div>
 
-              <div className="conflict-grid">
-                <div className="conflict-box">
-                  <div className="editor-pane-head">
-                    <span className="editor-pane-label">MAIN (Canonical Winner)</span>
-                    <span className="editor-pane-path" title={active.original_path}>
-                      {active.original_path}
-                    </span>
-                  </div>
-                  <pre className="conflict-pre">{active.main_content}</pre>
-                </div>
+              <UiTabs
+                value={activeTab}
+                onValueChange={(v) => {
+                  if (v === 'compare' || v === 'merge') setActiveTab(v);
+                }}
+              >
+                <UiTabsList aria-label="Conflict view mode" style={{ marginBottom: 14 }}>
+                  <UiTabsTab value="compare">Side-by-Side Diff</UiTabsTab>
+                  <UiTabsTab value="merge">Custom Merge</UiTabsTab>
+                </UiTabsList>
 
-                <div className="conflict-box">
-                  <div className="editor-pane-head">
-                    <span className="editor-pane-label">FORK ({active.losing_actor})</span>
-                    <span
-                      className="editor-pane-path"
-                      title={active.fork_path}
-                    >
-                      {active.fork_path.split('/').pop()}
-                    </span>
-                  </div>
-                  <pre className="conflict-pre">{active.fork_content}</pre>
-                </div>
-              </div>
+                <UiTabsPanel value="compare">
+                  <div className="conflict-grid">
+                    <div className="conflict-box">
+                      <div className="editor-pane-head">
+                        <span className="editor-pane-label">MAIN (Canonical Winner)</span>
+                        <span className="editor-pane-path" title={active.original_path}>
+                          {active.original_path}
+                        </span>
+                      </div>
+                      <pre className="conflict-pre">{active.main_content}</pre>
+                    </div>
 
-              {customMode && (
-                <div style={{ marginTop: 16 }}>
+                    <div className="conflict-box">
+                      <div className="editor-pane-head">
+                        <span className="editor-pane-label">FORK ({active.losing_actor})</span>
+                        <span className="editor-pane-path" title={active.fork_path}>
+                          {active.fork_path.split('/').pop()}
+                        </span>
+                      </div>
+                      <pre className="conflict-pre">{active.fork_content}</pre>
+                    </div>
+                  </div>
+                </UiTabsPanel>
+
+                <UiTabsPanel value="merge">
                   <div className="eyebrow">Custom Merged Markdown</div>
                   <textarea
                     className="textarea-field mono"
-                    style={{ minHeight: 220 }}
+                    style={{ minHeight: 240 }}
                     value={mergedDraft}
                     onChange={(e) => setMergedDraft(e.target.value)}
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
+                    <UiButton
+                      size="sm"
                       onClick={() =>
                         setMergedDraft(`${active.main_content}\n\n---\n\n${active.fork_content}`)
                       }
                     >
                       Combine Both
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-accent btn-sm"
+                    </UiButton>
+                    <UiButton
+                      variant="accent"
+                      size="sm"
                       disabled={busy}
                       onClick={() => void resolve('custom_merge')}
                     >
                       Save Custom Merge
-                    </button>
+                    </UiButton>
                   </div>
-                </div>
-              )}
+                </UiTabsPanel>
+              </UiTabs>
             </div>
           )}
         </div>

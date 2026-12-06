@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { slugify } from '@/lib/format';
 import { Link, useRouter } from '@/lib/router';
+import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type {
   CanvasSummary,
   JsonCanvasDocument,
@@ -10,7 +11,9 @@ import type {
   JsonCanvasNode,
   JsonCanvasSide,
 } from '@/types/brain';
-import { IconFile, IconMaximize } from '@/components/Icons';
+import { DitherBackdrop, DitherSkeleton } from '@/components/DitherSurface';
+import { UiButton, UiTooltip } from '@/components/ui';
+import { IconFile, IconMaximize, IconMinus, IconPlus } from '@/components/Icons';
 
 const PRESET_CANVAS_COLORS: Record<string, string> = {
   '1': '#dc2626',
@@ -20,6 +23,9 @@ const PRESET_CANVAS_COLORS: Record<string, string> = {
   '5': '#0891b2',
   '6': '#7c3aed',
 };
+
+const MIN_SCALE = 0.2;
+const MAX_SCALE = 2.5;
 
 function resolveCanvasColor(c?: string): string {
   if (!c) return 'var(--border-strong)';
@@ -84,6 +90,43 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
   const [cam, setCam] = useState({ x: 60, y: 60, scale: 0.9 });
   const panRef = useRef<{ x: number; y: number; camX: number; camY: number } | null>(null);
 
+  const zoomAtPoint = useCallback((factor: number, clientX: number, clientY: number) => {
+    const el = stageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const localY = clientY - rect.top;
+    setCam((prev) => {
+      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * factor));
+      const worldX = (localX - prev.x) / prev.scale;
+      const worldY = (localY - prev.y) / prev.scale;
+      return {
+        x: localX - worldX * nextScale,
+        y: localY - worldY * nextScale,
+        scale: nextScale,
+      };
+    });
+  }, []);
+
+  const zoomCenter = useCallback(
+    (factor: number) => {
+      const el = stageRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      zoomAtPoint(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    },
+    [zoomAtPoint],
+  );
+
+  const handlePan = useCallback((dx: number, dy: number) => {
+    setCam((prev) => ({ ...prev, x: prev.x + dx, y: prev.y + dy }));
+  }, []);
+
+  useViewportZoomGuard(stageRef, {
+    onZoom: zoomAtPoint,
+    onPan: handlePan,
+  });
+
   useEffect(() => {
     brainApi.listCanvases().then(setCanvases).catch(() => {});
   }, [auth.is_owner, dataVersion]);
@@ -139,7 +182,7 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const scale = Math.max(
-      0.2,
+      MIN_SCALE,
       Math.min(1.25, Math.min((rect.width - 80) / bounds.w, (rect.height - 80) / bounds.h)),
     );
     const x = (rect.width - bounds.w * scale) / 2 - bounds.minX * scale;
@@ -162,6 +205,7 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
 
   const groups = useMemo(() => (doc?.nodes ?? []).filter((n) => n.type === 'group'), [doc]);
   const cards = useMemo(() => (doc?.nodes ?? []).filter((n) => n.type !== 'group'), [doc]);
+  const zoomPct = Math.round(cam.scale * 100);
 
   const renderEdge = (edge: JsonCanvasEdge) => {
     const fromNode = nodeMap.get(edge.fromNode);
@@ -229,7 +273,7 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
           {canvases.length > 0 && (
             <select
               className="input-field"
-              style={{ width: 230, height: 28, padding: '0 8px', fontSize: 12 }}
+              style={{ width: 210, height: 28, padding: '0 8px', fontSize: 12 }}
               value={slug}
               onChange={(e) => navigate(`/canvas/${encodeURIComponent(e.target.value)}`)}
               aria-label="Select canvas file"
@@ -241,39 +285,45 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
               ))}
             </select>
           )}
-          <span className="mono tabular" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
-            {Math.round(cam.scale * 100)}%
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setCam((c) => ({ ...c, scale: Math.min(2.5, c.scale * 1.15) }))}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setCam((c) => ({ ...c, scale: Math.max(0.2, c.scale * 0.87) }))}
-          >
-            −
-          </button>
-          <button type="button" className="btn btn-sm" onClick={fitToScreen}>
-            <IconMaximize size={13} />
-            <span>Fit</span>
-          </button>
+
+          <div className="zoom-toolbar" role="group" aria-label="Canvas zoom controls">
+            <UiTooltip label="Zoom out">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(0.84)}
+                aria-label="Zoom out"
+              >
+                <IconMinus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <span className="zoom-pct mono tabular" data-zoom-pct={zoomPct}>
+              {zoomPct}%
+            </span>
+            <UiTooltip label="Zoom in">
+              <UiButton
+                size="sm"
+                className="zoom-tool-btn"
+                onClick={() => zoomCenter(1.2)}
+                aria-label="Zoom in"
+              >
+                <IconPlus size={12} />
+              </UiButton>
+            </UiTooltip>
+            <UiTooltip label="Fit canvas to viewport">
+              <UiButton size="sm" className="zoom-tool-btn" onClick={fitToScreen}>
+                <IconMaximize size={12} />
+                <span>Fit</span>
+              </UiButton>
+            </UiTooltip>
+          </div>
         </div>
       </div>
 
       <div
         ref={stageRef}
-        className="stage-canvas-wrap"
-        style={{
-          backgroundImage:
-            'radial-gradient(circle, var(--border) 1px, transparent 1px)',
-          backgroundSize: '20px 20px',
-          cursor: 'grab',
-        }}
+        className="stage-canvas-wrap stage-viewport-guard"
+        style={{ cursor: 'grab' }}
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest('a, button')) return;
           panRef.current = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
@@ -292,33 +342,32 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
         onPointerLeave={() => {
           panRef.current = null;
         }}
-        onWheel={(e: React.WheelEvent) => {
-          e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.09 : 0.92;
-          setCam((c) => ({
-            ...c,
-            scale: Math.max(0.2, Math.min(2.5, c.scale * factor)),
-          }));
-        }}
       >
+        <DitherBackdrop level={0.07} cell={4} />
+
         {loading && !doc ? (
-          <div className="empty-state">Loading JSON Canvas...</div>
+          <div className="empty-state" style={{ position: 'relative', zIndex: 2, maxWidth: 340, margin: '48px auto' }}>
+            <DitherSkeleton height={14} width="65%" />
+            <div style={{ height: 10 }} />
+            <DitherSkeleton height={10} width="85%" />
+          </div>
         ) : error ? (
-          <div className="empty-state">
+          <div className="empty-state" style={{ position: 'relative', zIndex: 2 }}>
             <div style={{ fontWeight: 600, marginBottom: 6 }}>Unable to load canvas</div>
             <div style={{ fontSize: 13 }}>{error}</div>
           </div>
         ) : (
           doc && (
             <div
+              className="stage-interactive-surface"
               style={{
                 position: 'absolute',
                 inset: 0,
+                zIndex: 1,
                 transform: `translate(${cam.x}px, ${cam.y}px) scale(${cam.scale})`,
                 transformOrigin: '0 0',
               }}
             >
-              {/* Group frames */}
               {groups.map((g) => {
                 const border = resolveCanvasColor(g.color);
                 return (
@@ -332,7 +381,7 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
                       height: g.height,
                       borderRadius: 8,
                       border: `1.5px solid ${border}`,
-                      background: 'color-mix(in srgb, var(--surface) 58%, transparent)',
+                      background: 'color-mix(in srgb, var(--surface) 72%, transparent)',
                     }}
                   >
                     {g.label && (
@@ -354,7 +403,6 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
                 );
               })}
 
-              {/* SVG Edges */}
               <svg
                 style={{
                   position: 'absolute',
@@ -382,7 +430,6 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
                 {doc.edges.map(renderEdge)}
               </svg>
 
-              {/* Cards: text / file / link */}
               {cards.map((node) => {
                 const accent = resolveCanvasColor(node.color);
                 const fileSlug =
@@ -406,6 +453,7 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 4,
+                      boxShadow: 'var(--shadow-card)',
                     }}
                   >
                     {node.type === 'file' ? (
@@ -468,11 +516,10 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
           )
         )}
 
-        {/* Minimap */}
         {doc && doc.nodes.length > 0 && (
           <div
             className="stage-overlay-card"
-            style={{ bottom: 14, right: 14, width: 176, height: 118, padding: 6 }}
+            style={{ bottom: 14, right: 14, width: 176, height: 118, padding: 6, zIndex: 5 }}
             aria-label="Canvas minimap"
           >
             <svg

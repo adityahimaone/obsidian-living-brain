@@ -33,6 +33,9 @@ export default defineConfig({
           if (!id.includes('node_modules')) {
             return undefined;
           }
+          if (id.includes('node_modules/@ui-sdk/')) {
+            return 'ui-sdk';
+          }
           if (id.includes('node_modules/@codemirror/') || id.includes('node_modules/@lezer/')) {
             return 'codemirror';
           }

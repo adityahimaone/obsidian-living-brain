@@ -2,18 +2,26 @@ import { BrainApiClient } from "./api";
 import {
   BrainCompanionSettings,
   ClientWsFrame,
+  DevicePlatform,
+  DeviceSyncState,
   ServerWsFrame,
   SyncChangeRecord,
   SyncConnectionState,
   SyncStatusSnapshot,
 } from "./types";
 import {
+  PlatformLike,
   buildWsUrl,
+  detectPlatform,
+  generateDeviceId,
   isExcludedPath,
   makeRequestId,
   normalizeVaultPath,
   sha256Hex,
 } from "./utils";
+
+export { detectPlatform, generateDeviceId };
+export type { PlatformLike };
 
 /**
  * Minimal cross-platform vault adapter so SyncEngine stays decoupled from Obsidian's
@@ -58,6 +66,12 @@ export interface SyncEngineOptions {
   onStatusChange?: (status: SyncStatusSnapshot) => void;
   onConflictFork?: (relPath: string, forkPath: string) => void;
   webSocketFactory?: WebSocketFactory;
+  platform?: DevicePlatform;
+  platformInfo?: PlatformLike;
+  appVersion?: string;
+  statusHeartbeatMs?: number;
+  progressReportEveryFiles?: number;
+  progressReportIntervalMs?: number;
   debounceMs?: number;
   remoteEchoTtlMs?: number;
 }
@@ -80,6 +94,12 @@ export class SyncEngine {
   private readonly onStatusChange?: (status: SyncStatusSnapshot) => void;
   private readonly onConflictFork?: (relPath: string, forkPath: string) => void;
   private readonly webSocketFactory: WebSocketFactory;
+  private readonly platform: DevicePlatform;
+  private readonly appVersion: string;
+  private readonly statusHeartbeatMs: number;
+  private readonly progressReportEveryFiles: number;
+  private readonly progressReportIntervalMs: number;
+  private readonly fallbackDeviceId: string;
   private readonly debounceMs: number;
   private readonly remoteEchoTtlMs: number;
 
@@ -90,12 +110,14 @@ export class SyncEngine {
   private proposalCount = 0;
   private conflictCount = 0;
   private lastError: string | null = null;
+  private totalFilesEstimate = 0;
 
   private ws: SyncWebSocketLike | null = null;
   private stopped = true;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private statusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private catchUpInFlight: Promise<void> | null = null;
 
@@ -131,11 +153,33 @@ export class SyncEngine {
     this.webSocketFactory =
       options.webSocketFactory ??
       ((url: string) => new globalThis.WebSocket(url) as unknown as SyncWebSocketLike);
+    this.platform = options.platform ?? detectPlatform(options.platformInfo);
+    this.appVersion = options.appVersion ?? "0.1.0";
+    this.statusHeartbeatMs = options.statusHeartbeatMs ?? 30_000;
+    this.progressReportEveryFiles = Math.max(
+      1,
+      options.progressReportEveryFiles ?? 5
+    );
+    this.progressReportIntervalMs = Math.max(
+      50,
+      options.progressReportIntervalMs ?? 500
+    );
+    this.fallbackDeviceId = generateDeviceId();
     this.debounceMs = options.debounceMs ?? 400;
     this.remoteEchoTtlMs = options.remoteEchoTtlMs ?? 5000;
 
     this.lastSyncSeq = Math.max(0, options.initialState.lastSyncSeq || 0);
     this.knownHashes = { ...(options.initialState.knownHashes || {}) };
+    this.totalFilesEstimate = Object.keys(this.knownHashes).length;
+  }
+
+  getPlatform(): DevicePlatform {
+    return this.platform;
+  }
+
+  getDeviceId(): string {
+    const configured = this.getSettings().deviceId?.trim();
+    return configured || this.fallbackDeviceId;
   }
 
   getStatus(): SyncStatusSnapshot {
@@ -166,10 +210,20 @@ export class SyncEngine {
     proposalCount?: number;
     conflictCount?: number;
   }): void {
+    const prevConflictCount = this.conflictCount;
     if (counts.triageCount !== undefined) this.triageCount = counts.triageCount;
     if (counts.proposalCount !== undefined) this.proposalCount = counts.proposalCount;
     if (counts.conflictCount !== undefined) this.conflictCount = counts.conflictCount;
     this.emitStatus();
+    if (
+      counts.conflictCount !== undefined &&
+      counts.conflictCount !== prevConflictCount &&
+      this.isSocketOpen()
+    ) {
+      this.emitWsStatus({
+        state: this.conflictCount > 0 ? "conflict" : "synced",
+      });
+    }
   }
 
   async start(): Promise<void> {
@@ -249,6 +303,14 @@ export class SyncEngine {
 
     if (this.isSocketOpen()) {
       this.setState("synced");
+      const finalCount = Object.keys(this.knownHashes).length;
+      this.totalFilesEstimate = finalCount;
+      this.emitWsStatus({
+        state: this.conflictCount > 0 ? "conflict" : "synced",
+        syncedFiles: finalCount,
+        totalFiles: finalCount,
+        pendingOps: this.offlineQueue.size + this.inflightPushes.size,
+      });
     } else if (!this.stopped && settings.autoSync) {
       this.connectWebSocket();
     }
@@ -257,6 +319,7 @@ export class SyncEngine {
 
   /**
    * Pulls all missed `upsert` / `delete` / `rename` operations since `lastSyncSeq`.
+   * Emits real-time incremental `status` telemetry frames over `/sync/ws` during batch catch-up.
    */
   async catchUp(): Promise<void> {
     if (this.catchUpInFlight) {
@@ -271,12 +334,63 @@ export class SyncEngine {
       try {
         const res = await this.api.getChanges(this.lastSyncSeq);
         const changes = [...(res.changes ?? [])].sort((a, b) => a.seq - b.seq);
+        const pendingChanges = changes.filter((c) => c.seq > this.lastSyncSeq);
 
-        for (const change of changes) {
-          if (change.seq <= this.lastSyncSeq) continue;
-          await this.applyRemoteChange(change);
-          if (change.seq > this.lastSyncSeq) {
-            this.lastSyncSeq = change.seq;
+        const baselineFiles = Object.keys(this.knownHashes).length;
+        const batchTotal = pendingChanges.length;
+
+        if (batchTotal > 0) {
+          const newPathSet = new Set<string>();
+          for (const change of pendingChanges) {
+            const norm = normalizeVaultPath(change.rel_path);
+            if (
+              change.op !== "delete" &&
+              !isExcludedPath(norm, settings.excludedPrefixes) &&
+              !(norm in this.knownHashes)
+            ) {
+              newPathSet.add(norm);
+            }
+          }
+
+          const estimatedTotal = Math.max(
+            batchTotal,
+            baselineFiles + newPathSet.size
+          );
+          const syncedStart = Math.max(0, estimatedTotal - batchTotal);
+          this.totalFilesEstimate = estimatedTotal;
+
+          // Emit 0% (or starting baseline) progress frame at start of batch catch-up
+          this.emitWsStatus({
+            state: "syncing",
+            syncedFiles: syncedStart,
+            totalFiles: estimatedTotal,
+            pendingOps: batchTotal + this.offlineQueue.size,
+          });
+
+          let processed = 0;
+          let lastReportAt = Date.now();
+
+          for (const change of pendingChanges) {
+            await this.applyRemoteChange(change);
+            if (change.seq > this.lastSyncSeq) {
+              this.lastSyncSeq = change.seq;
+            }
+            processed += 1;
+
+            const now = Date.now();
+            if (
+              processed < batchTotal &&
+              (processed % this.progressReportEveryFiles === 0 ||
+                now - lastReportAt >= this.progressReportIntervalMs)
+            ) {
+              lastReportAt = now;
+              this.emitWsStatus({
+                state: "syncing",
+                syncedFiles: Math.min(estimatedTotal, syncedStart + processed),
+                totalFiles: estimatedTotal,
+                pendingOps: batchTotal - processed + this.offlineQueue.size,
+              });
+            }
           }
         }
 
@@ -288,6 +402,15 @@ export class SyncEngine {
         await this.refreshServerCounts();
         this.lastError = null;
         this.setState("synced");
+
+        const finalCount = Object.keys(this.knownHashes).length;
+        this.totalFilesEstimate = finalCount;
+        this.emitWsStatus({
+          state: this.conflictCount > 0 ? "conflict" : "synced",
+          syncedFiles: finalCount,
+          totalFiles: finalCount,
+          pendingOps: this.offlineQueue.size,
+        });
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
         if (!this.isSocketOpen()) {
@@ -634,14 +757,20 @@ export class SyncEngine {
     socket.onopen = () => {
       this.reconnectAttempts = 0;
       this.lastError = null;
-      // Send initial auth handshake frame for servers validating via frame instead of query
+      // Send initial auth handshake frame (includes device_id & platform for v2 telemetry)
       this.sendFrame({
         type: "auth",
         token: settings.bearerToken.trim(),
         device: settings.deviceName || "obsidian-device",
         since: this.lastSyncSeq,
+        device_id: this.getDeviceId(),
+        platform: this.platform,
+      });
+      this.emitWsStatus({
+        state: this.conflictCount > 0 ? "conflict" : "syncing",
       });
       this.startPingLoop();
+      this.startStatusHeartbeatLoop();
       this.setState("synced");
       void this.catchUp().then(() => this.flushOfflineQueue());
     };
@@ -656,6 +785,7 @@ export class SyncEngine {
 
     socket.onclose = () => {
       this.stopPingLoop();
+      this.stopStatusHeartbeatLoop();
       if (this.ws === socket) {
         this.ws = null;
       }
@@ -696,7 +826,14 @@ export class SyncEngine {
           this.lastSyncSeq = frame.seq;
         }
         await this.savePersistedState();
+        this.totalFilesEstimate = Math.max(
+          this.totalFilesEstimate,
+          Object.keys(this.knownHashes).length
+        );
         this.emitStatus();
+        this.emitWsStatus({
+          state: this.conflictCount > 0 ? "conflict" : "synced",
+        });
         break;
       }
 
@@ -721,6 +858,10 @@ export class SyncEngine {
         }
 
         await this.savePersistedState();
+        this.totalFilesEstimate = Math.max(
+          this.totalFilesEstimate,
+          Object.keys(this.knownHashes).length
+        );
 
         if (frame.conflict_fork_path) {
           const forkPath = normalizeVaultPath(frame.conflict_fork_path);
@@ -730,8 +871,14 @@ export class SyncEngine {
             10000
           );
           this.onConflictFork?.(relPath, forkPath);
+          this.emitWsStatus({ state: "conflict" });
           // Pull winner + conflict fork file cleanly
           void this.catchUp();
+        } else if (this.inflightPushes.size === 0 && this.offlineQueue.size === 0) {
+          this.emitWsStatus({
+            state: this.conflictCount > 0 ? "conflict" : "synced",
+            pendingOps: 0,
+          });
         }
 
         this.emitStatus();
@@ -749,12 +896,30 @@ export class SyncEngine {
           this.conflictCount = frame.conflict_count;
         }
 
-        if (frame.kind === "conflict" && frame.fork_path) {
-          this.notify(
-            `Brain Conflict Fork created: ${frame.fork_path}`,
-            8000
-          );
-          this.onConflictFork?.("", frame.fork_path);
+        if (frame.kind === "conflict") {
+          if (this.conflictCount === 0) {
+            this.conflictCount = 1;
+          }
+          if (frame.fork_path) {
+            this.notify(
+              `Brain Conflict Fork created: ${frame.fork_path}`,
+              8000
+            );
+            this.onConflictFork?.("", frame.fork_path);
+          } else if (frame.message) {
+            this.notify(`Brain: ${frame.message}`, 6000);
+          }
+          this.emitWsStatus({ state: "conflict" });
+        } else if (frame.kind === "status") {
+          // Server auth/initial status acknowledgement
+          this.emitWsStatus({
+            state:
+              this.conflictCount > 0
+                ? "conflict"
+                : this.state === "syncing"
+                  ? "syncing"
+                  : "synced",
+          });
         } else if (frame.message) {
           this.notify(`Brain: ${frame.message}`, 5000);
         }
@@ -822,6 +987,57 @@ export class SyncEngine {
     this.ws.send(JSON.stringify(frame));
   }
 
+  /**
+   * Builds a v2 ADR-0014 telemetry `status` WebSocket frame aligned 1:1 with `braind`.
+   */
+  buildStatusFrame(overrides?: {
+    state?: DeviceSyncState;
+    syncedFiles?: number;
+    totalFiles?: number;
+    pendingOps?: number;
+    lastSyncSeq?: number;
+  }): Extract<ClientWsFrame, { type: "status" }> {
+    const settings = this.getSettings();
+    const knownCount = Object.keys(this.knownHashes).length;
+    const syncedFiles = overrides?.syncedFiles ?? knownCount;
+    const totalFiles =
+      overrides?.totalFiles ?? Math.max(this.totalFilesEstimate, knownCount, syncedFiles);
+    const pendingOps =
+      overrides?.pendingOps ?? this.offlineQueue.size + this.inflightPushes.size;
+    const defaultState: DeviceSyncState =
+      this.conflictCount > 0
+        ? "conflict"
+        : this.state === "syncing"
+          ? "syncing"
+          : this.state === "offline"
+            ? "offline"
+            : "synced";
+
+    return {
+      type: "status",
+      device_id: this.getDeviceId(),
+      device_name: settings.deviceName || "obsidian-device",
+      platform: this.platform,
+      last_sync_seq: overrides?.lastSyncSeq ?? this.lastSyncSeq,
+      synced_files: syncedFiles,
+      total_files: totalFiles,
+      pending_ops: pendingOps,
+      state: overrides?.state ?? defaultState,
+      app_version: this.appVersion,
+    };
+  }
+
+  emitWsStatus(overrides?: {
+    state?: DeviceSyncState;
+    syncedFiles?: number;
+    totalFiles?: number;
+    pendingOps?: number;
+    lastSyncSeq?: number;
+  }): void {
+    if (!this.isSocketOpen()) return;
+    this.sendFrame(this.buildStatusFrame(overrides));
+  }
+
   private markRemoteEcho(relPath: string, sha256: string): void {
     this.recentlyAppliedRemote.set(relPath, {
       sha256,
@@ -866,6 +1082,22 @@ export class SyncEngine {
     }
   }
 
+  private startStatusHeartbeatLoop(): void {
+    this.stopStatusHeartbeatLoop();
+    this.statusHeartbeatTimer = setInterval(() => {
+      if (this.isSocketOpen()) {
+        this.emitWsStatus();
+      }
+    }, this.statusHeartbeatMs);
+  }
+
+  private stopStatusHeartbeatLoop(): void {
+    if (this.statusHeartbeatTimer) {
+      clearInterval(this.statusHeartbeatTimer);
+      this.statusHeartbeatTimer = null;
+    }
+  }
+
   private scheduleFallbackInterval(): void {
     if (this.fallbackIntervalTimer) {
       clearInterval(this.fallbackIntervalTimer);
@@ -885,6 +1117,7 @@ export class SyncEngine {
       this.reconnectTimer = null;
     }
     this.stopPingLoop();
+    this.stopStatusHeartbeatLoop();
     if (this.fallbackIntervalTimer) {
       clearInterval(this.fallbackIntervalTimer);
       this.fallbackIntervalTimer = null;

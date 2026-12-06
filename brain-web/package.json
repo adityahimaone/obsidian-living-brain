@@ -16,6 +16,8 @@
     "@codemirror/state": "^6.5.2",
     "@codemirror/theme-one-dark": "^6.1.2",
     "@codemirror/view": "^6.36.5",
+    "@ui-sdk/core": "^0.1.0-beta.24",
+    "@ui-sdk/react": "^0.1.0-beta.24",
     "d3": "^7.9.0",
     "katex": "^0.16.21",
     "mermaid": "^11.6.0",

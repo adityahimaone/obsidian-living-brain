@@ -28,6 +28,9 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "ti
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3.15"
+argon2 = "0.6"
+webauthn-rs = { version = "0.6", default-features = false }
+url = "2"
 
 [profile.release]
 opt-level = "z"

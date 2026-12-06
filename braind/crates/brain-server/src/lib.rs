@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::{
     Router, middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use tokio::sync::mpsc;
 use tower_http::compression::CompressionLayer;
@@ -46,10 +46,9 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
         // Health & Auth
         .route("/api/health", get(web::api::get_health))
         .route("/api/auth/me", get(auth::get_auth_me))
+        .route("/api/auth/login", post(auth::post_password_login))
         .route("/api/auth/dev-login", post(auth::post_dev_login))
         .route("/api/auth/logout", post(auth::post_logout))
-        .route("/api/auth/passkey/start", post(auth::post_passkey_start))
-        .route("/api/auth/passkey/finish", post(auth::post_passkey_finish))
         .route(
             "/api/auth/passkey/register/start",
             post(auth::post_passkey_register_start),
@@ -59,6 +58,21 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
             post(auth::post_passkey_register_finish),
         )
         .route(
+            "/api/auth/passkey/login/start",
+            post(auth::post_passkey_login_start),
+        )
+        .route(
+            "/api/auth/passkey/login/finish",
+            post(auth::post_passkey_login_finish),
+        )
+        .route("/api/auth/passkey/start", post(auth::post_passkey_login_start))
+        .route(
+            "/api/auth/passkey/finish",
+            post(auth::post_passkey_login_finish),
+        )
+        .route("/api/auth/passkeys", get(auth::get_passkeys))
+        .route("/api/auth/passkeys/{id}", delete(auth::delete_passkey))
+        .route(
             "/api/auth/oauth/{provider}/start",
             get(auth::get_oauth_start),
         )
@@ -66,7 +80,7 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
             "/api/auth/oauth/{provider}/callback",
             get(auth::get_oauth_callback),
         )
-        // Content, Tree, Graph, Canvases, Search, Assets, SSE
+        // Owner-Gated Content, Tree, Graph, Canvases, Search, Assets, Devices, SSE (401 when locked)
         .route(
             "/api/notes",
             get(web::api::get_notes).post(web::api::post_create_note),
@@ -82,6 +96,7 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(web::api::get_search))
         .route("/api/assets/{*path}", get(web::api::get_asset))
         .route("/api/events", get(web::api::get_events_sse))
+        .route("/api/devices", get(web::api::get_devices))
         // Owner Studio (strict 404 when unauthenticated!)
         .route(
             "/api/studio/triage",
@@ -148,6 +163,7 @@ pub fn build_tailnet_router(state: Arc<AppState>) -> Router {
             "/api/plugin/tree/rebuild",
             post(sync::ws::plugin_post_tree_rebuild),
         )
+        .route("/api/plugin/devices", get(sync::ws::plugin_get_devices))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -162,5 +178,6 @@ pub fn build_unix_router(state: Arc<AppState>) -> Router {
             "/api/plugin/tree/rebuild",
             post(sync::ws::plugin_post_tree_rebuild),
         )
+        .route("/api/plugin/devices", get(sync::ws::plugin_get_devices))
         .with_state(state)
 }

@@ -1,6 +1,6 @@
 # ADR-0011: Subdomain Edge Architecture, Zero-Leak Routing, and Passkey/OAuth Auth
 
-- **Status:** Accepted
+- **Status:** Accepted — Amended by [ADR-0013](0013-full-vault-lock-and-password-passkey-auth.md) (Full Vault Lock Gate replaces unauthenticated Public Garden serving; Argon2id password login replaces OAuth fallback alongside real `webauthn-rs` Passkeys)
 - **Date:** 2026-12-06
 - **Deciders:** Aditya Himawan
 

@@ -4,7 +4,25 @@ import { useRouter } from '@/lib/router';
 import { brainApi } from '@/lib/api';
 import { colorForDomain } from '@/lib/format';
 import type { SearchHit } from '@/types/brain';
-import { IconBot, IconCanvas, IconFile, IconGraph, IconHome, IconSearch, IconSpark, IconTree } from './Icons';
+import {
+  UiDialog,
+  UiDialogBackdrop,
+  UiDialogContent,
+  UiDialogTitle,
+  UiTabs,
+  UiTabsList,
+  UiTabsTab,
+} from '@/components/ui';
+import {
+  IconBot,
+  IconCanvas,
+  IconFile,
+  IconGraph,
+  IconHome,
+  IconSearch,
+  IconSpark,
+  IconTree,
+} from './Icons';
 
 interface QuickAction {
   id: string;
@@ -15,7 +33,7 @@ interface QuickAction {
 }
 
 const QUICK_ACTIONS: QuickAction[] = [
-  { id: 'home', label: 'Home / Dashboard', subtitle: 'Overview & Quick Capture', to: '/' },
+  { id: 'home', label: 'Home / Dashboard', subtitle: 'Overview, Device Sync & Quick Capture', to: '/' },
   { id: 'tree', label: 'Knowledge Tree Explorer', subtitle: 'Zoomable D3 horizontal & radial tree', to: '/tree' },
   { id: 'graph', label: 'Global Graph View', subtitle: '60 FPS interactive neighborhood graph', to: '/graph' },
   { id: 'canvas', label: 'Knowledge Tree Canvas', subtitle: 'JSON Canvas 1.0 viewer', to: '/canvas/knowledge-tree' },
@@ -39,7 +57,7 @@ export function CommandPalette() {
       setQuery('');
       setHits([]);
       setSelectedIdx(0);
-      window.setTimeout(() => inputRef.current?.focus(), 10);
+      window.requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [cmdOpen]);
 
@@ -65,7 +83,7 @@ export function CommandPalette() {
       } finally {
         if (!cancelled) setLoading(false);
       }
-    }, 110);
+    }, 100);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -86,10 +104,7 @@ export function CommandPalette() {
   useEffect(() => {
     if (!cmdOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setCmdOpen(false);
-      } else if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedIdx((i) => (totalItems > 0 ? (i + 1) % totalItems : 0));
       } else if (e.key === 'ArrowUp') {
@@ -117,42 +132,42 @@ export function CommandPalette() {
     return () => window.removeEventListener('keydown', onKey);
   }, [cmdOpen, hits, visibleActions, selectedIdx, totalItems, query, navigate, setCmdOpen]);
 
-  if (!cmdOpen) return null;
-
+  // ZERO open/close animation on Cmd+K Command Palette (instant prop) — Emil Kowalski / Raycast rule
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Hybrid search and command palette"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) setCmdOpen(false);
-      }}
-    >
-      <div className="modal-card">
+    <UiDialog open={cmdOpen} onOpenChange={setCmdOpen}>
+      <UiDialogBackdrop instant />
+      <UiDialogContent
+        instant
+        alignTop
+        initialFocus="#cmd-palette-input"
+        className="cmd-dialog-content"
+      >
+        <UiDialogTitle className="sr-only">Hybrid search and command palette</UiDialogTitle>
+
         <div className="cmd-input-row">
           <IconSearch size={16} />
           <input
+            id="cmd-palette-input"
             ref={inputRef}
             className="cmd-input"
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search notes (FTS5 + vector hybrid) or jump to route..."
+            aria-label="Search notes or jump to route"
           />
-          <div style={{ display: 'flex', gap: 4 }}>
-            {(['hybrid', 'fts', 'vector'] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                className={`seg-btn ${mode === m ? 'active' : ''}`}
-                style={{ padding: '0 7px', flex: 'none' }}
-                onClick={() => setMode(m)}
-              >
-                {m}
-              </button>
-            ))}
-          </div>
+          <UiTabs
+            value={mode}
+            onValueChange={(val) => {
+              if (val === 'hybrid' || val === 'fts' || val === 'vector') setMode(val);
+            }}
+          >
+            <UiTabsList compact aria-label="Search index mode">
+              <UiTabsTab value="hybrid">hybrid</UiTabsTab>
+              <UiTabsTab value="fts">fts</UiTabsTab>
+              <UiTabsTab value="vector">vector</UiTabsTab>
+            </UiTabsList>
+          </UiTabs>
           <span className="kbd">ESC</span>
         </div>
 
@@ -254,7 +269,7 @@ export function CommandPalette() {
             </>
           )}
         </div>
-      </div>
-    </div>
+      </UiDialogContent>
+    </UiDialog>
   );
 }

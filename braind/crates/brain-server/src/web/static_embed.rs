@@ -68,7 +68,11 @@ pub async fn serve_spa_or_asset(
     }
 
     // 3. Fast Rust HTML & OpenGraph shell injection for `/n/:slug`
+    // ADR-0013 Full Vault Lock Gate: unauthenticated requests receive bare index.html with ZERO note/OG leakage!
     if let Some(rest) = raw_path.strip_prefix("/n/") {
+        if !session.is_owner {
+            return Html(load_index_html()).into_response();
+        }
         let slug = rest.trim_matches('/');
         if slug.is_empty() || slug.contains('/') {
             return zero_leak_not_found();

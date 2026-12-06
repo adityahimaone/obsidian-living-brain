@@ -1,7 +1,7 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type BrainCompanionPlugin from "./main";
 import { DEFAULT_EXCLUDED_PREFIXES } from "./types";
-import { parsePrefixList } from "./utils";
+import { formatPlatformLabel, parsePrefixList } from "./utils";
 
 export class BrainCompanionSettingTab extends PluginSettingTab {
   private readonly plugin: BrainCompanionPlugin;
@@ -72,6 +72,19 @@ export class BrainCompanionSettingTab extends PluginSettingTab {
             this.plugin.settings.deviceName = value.trim() || "obsidian-device";
             await this.plugin.savePluginState();
           })
+      );
+
+    const deviceId = this.plugin.syncEngine.getDeviceId();
+    const detectedPlatform = this.plugin.syncEngine.getPlatform();
+    new Setting(containerEl)
+      .setName("Device Identity & Platform")
+      .setDesc(
+        `Persistent Device ID: ${deviceId} · Detected platform: ${formatPlatformLabel(detectedPlatform)} (${detectedPlatform})`
+      )
+      .addButton((btn) =>
+        btn.setButtonText("View Devices Sync Status").onClick(() => {
+          this.plugin.openDevicesModal();
+        })
       );
 
     new Setting(containerEl)

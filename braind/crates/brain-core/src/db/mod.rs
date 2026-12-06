@@ -277,6 +277,53 @@ pub struct SessionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSyncStatus {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub role: String,
+    pub tailnet_ip: Option<String>,
+    pub last_sync_seq: i64,
+    pub head_seq: i64,
+    pub synced_files: usize,
+    pub total_files: usize,
+    pub progress_pct: u8,
+    pub state: String,
+    pub pending_ops: usize,
+    pub app_version: Option<String>,
+    pub is_tailscale_online: bool,
+    pub is_ws_connected: bool,
+    pub last_seen_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceSyncUpsert {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub tailnet_ip: Option<String>,
+    pub last_sync_seq: i64,
+    pub synced_files: usize,
+    pub total_files: usize,
+    pub pending_ops: usize,
+    pub state: String,
+    pub app_version: Option<String>,
+    pub is_tailscale_online: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TailscalePeerUpsert {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub is_hub: bool,
+    pub tailnet_ip: Option<String>,
+    pub is_online: bool,
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardStats {
     pub total_notes: usize,
     pub public_notes: usize,
@@ -483,6 +530,25 @@ impl BrainDb {
                 expires_at       TEXT NOT NULL,
                 revoked_at       TEXT
             );
+
+            -- 11. Per-Device Sync Telemetry & Tailscale Peer Status (ADR-0014)
+            CREATE TABLE IF NOT EXISTS sync_devices (
+                device_id           TEXT PRIMARY KEY,
+                device_name         TEXT NOT NULL,
+                platform            TEXT NOT NULL,
+                tailnet_ip          TEXT,
+                last_sync_seq       INTEGER NOT NULL DEFAULT 0,
+                synced_files        INTEGER NOT NULL DEFAULT 0,
+                total_files         INTEGER NOT NULL DEFAULT 0,
+                progress_pct        INTEGER NOT NULL DEFAULT 0,
+                state               TEXT NOT NULL DEFAULT 'offline',
+                pending_ops         INTEGER NOT NULL DEFAULT 0,
+                app_version         TEXT,
+                is_tailscale_online INTEGER NOT NULL DEFAULT 0,
+                last_seen_at        TEXT NOT NULL,
+                updated_at          TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_devices_ip ON sync_devices(tailnet_ip);
             "#,
         )?;
         Ok(())
@@ -1898,15 +1964,64 @@ impl BrainDb {
         credential_id: &str,
         passkey_json: &str,
         label: Option<&str>,
+    ) -> BrainResult<WebAuthnCredentialRecord> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO webauthn_credentials (user_email, credential_id, passkey_json, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(credential_id) DO UPDATE SET
+                user_email = excluded.user_email,
+                passkey_json = excluded.passkey_json,
+                label = COALESCE(excluded.label, webauthn_credentials.label)",
+            params![user_email, credential_id, passkey_json, label, &now],
+        )?;
+        let rec = conn.query_row(
+            "SELECT id, user_email, credential_id, passkey_json, label, created_at, last_used_at
+             FROM webauthn_credentials WHERE credential_id = ?1",
+            params![credential_id],
+            |r| {
+                Ok(WebAuthnCredentialRecord {
+                    id: r.get(0)?,
+                    user_email: r.get(1)?,
+                    credential_id: r.get(2)?,
+                    passkey_json: r.get(3)?,
+                    label: r.get(4)?,
+                    created_at: r.get(5)?,
+                    last_used_at: r.get(6)?,
+                })
+            },
+        )?;
+        Ok(rec)
+    }
+
+    pub fn update_webauthn_credential_usage(
+        &self,
+        credential_id: &str,
+        passkey_json: &str,
     ) -> BrainResult<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT OR REPLACE INTO webauthn_credentials (user_email, credential_id, passkey_json, label, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![user_email, credential_id, passkey_json, label, &now],
+            "UPDATE webauthn_credentials
+             SET passkey_json = ?1, last_used_at = ?2
+             WHERE credential_id = ?3",
+            params![passkey_json, &now, credential_id],
         )?;
         Ok(())
+    }
+
+    pub fn delete_webauthn_credential(&self, id: i64) -> BrainResult<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute("DELETE FROM webauthn_credentials WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn count_webauthn_credentials(&self) -> BrainResult<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM webauthn_credentials", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn list_webauthn_credentials(
@@ -1994,6 +2109,382 @@ impl BrainDb {
             params![&now, session_id],
         )?;
         Ok(())
+    }
+
+    // --- Per-Device Sync Telemetry & Tailscale Peers (ADR-0014) ---
+
+    pub fn upsert_device_status(
+        &self,
+        input: &DeviceSyncUpsert,
+        is_ws_connected: bool,
+    ) -> BrainResult<DeviceSyncStatus> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let head_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_log", [], |r| r.get(0))?;
+        let vault_files: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+        let vault_total = vault_files.max(0) as usize;
+
+        let norm_platform = normalize_platform(&input.platform);
+        let eff_total = if input.total_files > 0 {
+            input.total_files
+        } else {
+            vault_total
+        };
+        let eff_synced = if input.synced_files > 0 {
+            input.synced_files.min(eff_total.max(input.synced_files))
+        } else if input.last_sync_seq >= head_seq && input.pending_ops == 0 {
+            eff_total
+        } else {
+            0
+        };
+        let eff_state = normalize_device_state(
+            &input.state,
+            input.last_sync_seq,
+            head_seq,
+            input.pending_ops,
+            is_ws_connected,
+        );
+        let progress_pct = compute_sync_progress_pct(
+            input.last_sync_seq,
+            head_seq,
+            eff_synced,
+            eff_total,
+            input.pending_ops,
+            &eff_state,
+        );
+
+        let existing_ts: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT tailnet_ip, is_tailscale_online FROM sync_devices WHERE device_id = ?1",
+                params![&input.device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let merged_ip = input
+            .tailnet_ip
+            .clone()
+            .or_else(|| existing_ts.as_ref().and_then(|(ip, _)| ip.clone()));
+        let merged_ts_online = input
+            .is_tailscale_online
+            .map(i64::from)
+            .unwrap_or_else(|| existing_ts.map(|(_, o)| o).unwrap_or(0));
+
+        conn.execute(
+            r#"
+            INSERT INTO sync_devices (
+                device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                synced_files, total_files, progress_pct, state, pending_ops,
+                app_version, is_tailscale_online, last_seen_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?13
+            )
+            ON CONFLICT(device_id) DO UPDATE SET
+                device_name         = excluded.device_name,
+                platform            = CASE WHEN excluded.platform != 'unknown' THEN excluded.platform ELSE sync_devices.platform END,
+                tailnet_ip          = COALESCE(excluded.tailnet_ip, sync_devices.tailnet_ip),
+                last_sync_seq       = excluded.last_sync_seq,
+                synced_files        = excluded.synced_files,
+                total_files         = excluded.total_files,
+                progress_pct        = excluded.progress_pct,
+                state               = excluded.state,
+                pending_ops         = excluded.pending_ops,
+                app_version         = COALESCE(excluded.app_version, sync_devices.app_version),
+                is_tailscale_online = excluded.is_tailscale_online,
+                last_seen_at        = excluded.last_seen_at,
+                updated_at          = excluded.updated_at
+            "#,
+            params![
+                &input.device_id,
+                &input.device_name,
+                &norm_platform,
+                &merged_ip,
+                input.last_sync_seq,
+                eff_synced as i64,
+                eff_total as i64,
+                progress_pct as i64,
+                &eff_state,
+                input.pending_ops as i64,
+                &input.app_version,
+                merged_ts_online,
+                &now
+            ],
+        )?;
+
+        Ok(DeviceSyncStatus {
+            device_id: input.device_id.clone(),
+            device_name: input.device_name.clone(),
+            platform: norm_platform,
+            role: if input.device_id == "vps-hub" {
+                "hub".to_string()
+            } else {
+                "client".to_string()
+            },
+            tailnet_ip: merged_ip,
+            last_sync_seq: input.last_sync_seq,
+            head_seq,
+            synced_files: eff_synced,
+            total_files: eff_total,
+            progress_pct,
+            state: eff_state,
+            pending_ops: input.pending_ops,
+            app_version: input.app_version.clone(),
+            is_tailscale_online: merged_ts_online != 0,
+            is_ws_connected,
+            last_seen_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Merge a Tailscale peer or VPS Hub into `sync_devices` without overwriting higher-precision
+    /// live plugin sync telemetry (`last_sync_seq`, `synced_files`, `progress_pct`, `state`).
+    pub fn upsert_tailscale_peer(
+        &self,
+        peer: &TailscalePeerUpsert,
+        connected_ws_ids: &HashSet<String>,
+    ) -> BrainResult<DeviceSyncStatus> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let head_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_log", [], |r| r.get(0))?;
+        let vault_files: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+        let vault_total = vault_files.max(0) as usize;
+        let norm_platform = normalize_platform(&peer.platform);
+
+        if peer.is_hub {
+            conn.execute(
+                r#"
+                INSERT INTO sync_devices (
+                    device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                    synced_files, total_files, progress_pct, state, pending_ops,
+                    app_version, is_tailscale_online, last_seen_at, updated_at
+                ) VALUES (
+                    'vps-hub', ?1, ?2, ?3, ?4,
+                    ?5, ?5, 100, 'synced', 0,
+                    ?6, 1, ?7, ?7
+                )
+                ON CONFLICT(device_id) DO UPDATE SET
+                    device_name         = excluded.device_name,
+                    platform            = excluded.platform,
+                    tailnet_ip          = COALESCE(excluded.tailnet_ip, sync_devices.tailnet_ip),
+                    last_sync_seq       = excluded.last_sync_seq,
+                    synced_files        = excluded.synced_files,
+                    total_files         = excluded.total_files,
+                    progress_pct        = 100,
+                    state               = 'synced',
+                    pending_ops         = 0,
+                    is_tailscale_online = 1,
+                    last_seen_at        = excluded.last_seen_at,
+                    updated_at          = excluded.updated_at
+                "#,
+                params![
+                    &peer.device_name,
+                    &norm_platform,
+                    &peer.tailnet_ip,
+                    head_seq,
+                    vault_total as i64,
+                    env!("CARGO_PKG_VERSION"),
+                    &now
+                ],
+            )?;
+            return Ok(DeviceSyncStatus {
+                device_id: "vps-hub".to_string(),
+                device_name: peer.device_name.clone(),
+                platform: norm_platform,
+                role: "hub".to_string(),
+                tailnet_ip: peer.tailnet_ip.clone(),
+                last_sync_seq: head_seq,
+                head_seq,
+                synced_files: vault_total,
+                total_files: vault_total,
+                progress_pct: 100,
+                state: "synced".to_string(),
+                pending_ops: 0,
+                app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                is_tailscale_online: true,
+                is_ws_connected: false,
+                last_seen_at: now.clone(),
+                updated_at: now,
+            });
+        }
+
+        // Try to match an existing plugin-tracked device by device_id, tailnet_ip, or case-insensitive device_name
+        let matched_id: Option<String> = conn
+            .query_row(
+                r#"
+                SELECT device_id FROM sync_devices
+                WHERE device_id = ?1
+                   OR (?2 IS NOT NULL AND tailnet_ip = ?2)
+                   OR lower(device_name) = lower(?3)
+                LIMIT 1
+                "#,
+                params![&peer.device_id, &peer.tailnet_ip, &peer.device_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let ts_online_int = i64::from(peer.is_online);
+        let eff_last_seen = if peer.is_online {
+            now.clone()
+        } else {
+            peer.last_seen_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("0001-01-01"))
+                .unwrap_or(&now)
+                .to_string()
+        };
+
+        let target_id = if let Some(existing_id) = matched_id {
+            let is_ws = connected_ws_ids.contains(&existing_id);
+            conn.execute(
+                r#"
+                UPDATE sync_devices SET
+                    tailnet_ip          = COALESCE(?1, tailnet_ip),
+                    platform            = CASE WHEN platform = 'unknown' THEN ?2 ELSE platform END,
+                    is_tailscale_online = ?3,
+                    last_seen_at        = CASE WHEN ?3 = 1 THEN ?4 ELSE last_seen_at END,
+                    state               = CASE
+                        WHEN ?5 = 1 THEN state
+                        WHEN ?3 = 0 THEN 'offline'
+                        WHEN state = 'offline' AND last_sync_seq >= ?6 AND pending_ops = 0 THEN 'synced'
+                        WHEN state = 'offline' THEN 'behind'
+                        ELSE state
+                    END,
+                    updated_at          = ?4
+                WHERE device_id = ?7
+                "#,
+                params![
+                    &peer.tailnet_ip,
+                    &norm_platform,
+                    ts_online_int,
+                    &now,
+                    i64::from(is_ws),
+                    head_seq,
+                    &existing_id
+                ],
+            )?;
+            existing_id
+        } else {
+            let init_state = if !peer.is_online {
+                "offline"
+            } else if head_seq == 0 {
+                "synced"
+            } else {
+                "behind"
+            };
+            let init_pct = if init_state == "synced" { 100 } else { 0 };
+            conn.execute(
+                r#"
+                INSERT INTO sync_devices (
+                    device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                    synced_files, total_files, progress_pct, state, pending_ops,
+                    app_version, is_tailscale_online, last_seen_at, updated_at
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, 0,
+                    0, ?5, ?6, ?7, 0,
+                    NULL, ?8, ?9, ?10
+                )
+                "#,
+                params![
+                    &peer.device_id,
+                    &peer.device_name,
+                    &norm_platform,
+                    &peer.tailnet_ip,
+                    vault_total as i64,
+                    init_pct as i64,
+                    init_state,
+                    ts_online_int,
+                    &eff_last_seen,
+                    &now
+                ],
+            )?;
+            peer.device_id.clone()
+        };
+
+        let is_ws = connected_ws_ids.contains(&target_id);
+        let row = conn.query_row(
+            "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                    synced_files, total_files, progress_pct, state, pending_ops,
+                    app_version, is_tailscale_online, last_seen_at, updated_at
+             FROM sync_devices WHERE device_id = ?1",
+            params![&target_id],
+            |r| row_to_device_status(r, head_seq, vault_total, is_ws),
+        )?;
+        Ok(row)
+    }
+
+    pub fn mark_device_offline(&self, device_id: &str) -> BrainResult<Option<DeviceSyncStatus>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let head_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_log", [], |r| r.get(0))?;
+        let vault_files: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+        let vault_total = vault_files.max(0) as usize;
+
+        let changed = conn.execute(
+            "UPDATE sync_devices
+             SET state = CASE WHEN is_tailscale_online = 1 AND last_sync_seq >= ?1 AND pending_ops = 0 THEN 'synced'
+                              WHEN is_tailscale_online = 1 THEN 'behind'
+                              ELSE 'offline' END,
+                 updated_at = ?2
+             WHERE device_id = ?3 AND device_id != 'vps-hub'",
+            params![head_seq, &now, device_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let rec = conn
+            .query_row(
+                "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                        synced_files, total_files, progress_pct, state, pending_ops,
+                        app_version, is_tailscale_online, last_seen_at, updated_at
+                 FROM sync_devices WHERE device_id = ?1",
+                params![device_id],
+                |r| row_to_device_status(r, head_seq, vault_total, false),
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_devices_with_progress(
+        &self,
+        connected_ws_ids: &HashSet<String>,
+    ) -> BrainResult<(i64, usize, Vec<DeviceSyncStatus>)> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let head_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_log", [], |r| r.get(0))?;
+        let vault_files: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
+        let vault_total = vault_files.max(0) as usize;
+
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
+                    synced_files, total_files, progress_pct, state, pending_ops,
+                    app_version, is_tailscale_online, last_seen_at, updated_at
+             FROM sync_devices",
+        )?;
+        let mut devices = stmt
+            .query_map([], |r| {
+                let dev_id: String = r.get(0)?;
+                let is_ws = connected_ws_ids.contains(&dev_id);
+                row_to_device_status(r, head_seq, vault_total, is_ws)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Sort: Hub first, then WS-connected, then Tailscale-online, then highest progress, then name
+        devices.sort_by(|a, b| {
+            let a_hub = a.role == "hub";
+            let b_hub = b.role == "hub";
+            b_hub
+                .cmp(&a_hub)
+                .then_with(|| b.is_ws_connected.cmp(&a.is_ws_connected))
+                .then_with(|| b.is_tailscale_online.cmp(&a.is_tailscale_online))
+                .then_with(|| b.progress_pct.cmp(&a.progress_pct))
+                .then_with(|| a.device_name.to_lowercase().cmp(&b.device_name.to_lowercase()))
+        });
+
+        Ok((head_seq, vault_total, devices))
     }
 
     // --- Dashboard Summary Stats ---
@@ -2097,6 +2588,182 @@ fn load_facets_for_note(conn: &Connection, note_id: &str) -> BrainResult<Vec<Str
         .query_map(params![note_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub fn normalize_platform(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "macos" | "darwin" | "mac" | "osx" | "mac os" => "macos".to_string(),
+        "windows" | "win" | "win32" | "win64" => "windows".to_string(),
+        "android" => "android".to_string(),
+        "ios" | "iphone" | "ipad" | "ipados" => "ios".to_string(),
+        "linux" | "ubuntu" | "debian" | "fedora" | "arch" => "linux".to_string(),
+        s if s.contains("mac") || s.contains("darwin") => "macos".to_string(),
+        s if s.contains("win") => "windows".to_string(),
+        s if s.contains("android") => "android".to_string(),
+        s if s.contains("ios") || s.contains("iphone") || s.contains("ipad") => "ios".to_string(),
+        s if s.contains("linux") || s.contains("ubuntu") => "linux".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+pub fn normalize_device_state(
+    raw_state: &str,
+    last_sync_seq: i64,
+    head_seq: i64,
+    pending_ops: usize,
+    is_ws_connected: bool,
+) -> String {
+    match raw_state.trim().to_ascii_lowercase().as_str() {
+        "conflict" => "conflict".to_string(),
+        "syncing" => "syncing".to_string(),
+        "offline" if !is_ws_connected => "offline".to_string(),
+        "synced" if last_sync_seq >= head_seq && pending_ops == 0 => "synced".to_string(),
+        "behind" => "behind".to_string(),
+        _ => {
+            if last_sync_seq >= head_seq && pending_ops == 0 {
+                "synced".to_string()
+            } else if is_ws_connected {
+                "syncing".to_string()
+            } else {
+                "behind".to_string()
+            }
+        }
+    }
+}
+
+pub fn compute_sync_progress_pct(
+    last_sync_seq: i64,
+    head_seq: i64,
+    synced_files: usize,
+    total_files: usize,
+    pending_ops: usize,
+    state: &str,
+) -> u8 {
+    if state == "synced"
+        || (last_sync_seq >= head_seq
+            && pending_ops == 0
+            && (total_files == 0 || synced_files >= total_files))
+    {
+        return 100;
+    }
+
+    let cap: u8 = if last_sync_seq < head_seq || pending_ops > 0 || state == "syncing" {
+        99
+    } else {
+        100
+    };
+
+    if total_files > 0 && synced_files > 0 {
+        let pct = ((synced_files.min(total_files) * 100) / total_files) as u8;
+        return pct.min(cap);
+    }
+
+    if head_seq > 0 && last_sync_seq > 0 {
+        let pct = (((last_sync_seq.min(head_seq) * 100) / head_seq) as u8).min(cap);
+        return pct;
+    }
+
+    0
+}
+
+fn row_to_device_status(
+    r: &rusqlite::Row<'_>,
+    head_seq: i64,
+    vault_total: usize,
+    is_ws_connected: bool,
+) -> rusqlite::Result<DeviceSyncStatus> {
+    let device_id: String = r.get(0)?;
+    let device_name: String = r.get(1)?;
+    let platform: String = r.get(2)?;
+    let tailnet_ip: Option<String> = r.get(3)?;
+    let stored_seq: i64 = r.get(4)?;
+    let stored_synced: usize = r.get::<_, i64>(5)?.max(0) as usize;
+    let stored_total: usize = r.get::<_, i64>(6)?.max(0) as usize;
+    let stored_pct: u8 = r.get::<_, i64>(7)?.clamp(0, 100) as u8;
+    let stored_state: String = r.get(8)?;
+    let pending_ops: usize = r.get::<_, i64>(9)?.max(0) as usize;
+    let app_version: Option<String> = r.get(10)?;
+    let is_tailscale_online = r.get::<_, i64>(11)? != 0;
+    let last_seen_at: String = r.get(12)?;
+    let updated_at: String = r.get(13)?;
+
+    let is_hub = device_id == "vps-hub";
+    if is_hub {
+        return Ok(DeviceSyncStatus {
+            device_id,
+            device_name,
+            platform,
+            role: "hub".to_string(),
+            tailnet_ip,
+            last_sync_seq: head_seq,
+            head_seq,
+            synced_files: vault_total,
+            total_files: vault_total,
+            progress_pct: 100,
+            state: "synced".to_string(),
+            pending_ops: 0,
+            app_version,
+            is_tailscale_online: true,
+            is_ws_connected: false,
+            last_seen_at,
+            updated_at,
+        });
+    }
+
+    let eff_total = if stored_total > 0 {
+        stored_total.max(vault_total)
+    } else {
+        vault_total
+    };
+    let eff_state = if stored_state == "conflict" {
+        "conflict".to_string()
+    } else if stored_state == "syncing" && (is_ws_connected || is_tailscale_online) {
+        "syncing".to_string()
+    } else if !is_ws_connected && !is_tailscale_online {
+        "offline".to_string()
+    } else if stored_seq >= head_seq && pending_ops == 0 && (stored_synced == 0 || stored_synced >= eff_total) {
+        "synced".to_string()
+    } else {
+        "behind".to_string()
+    };
+
+    let progress_pct = if eff_state == "synced" {
+        100
+    } else if (stored_synced > 0 && eff_total > 0) || (stored_seq > 0 && head_seq > 0) {
+        compute_sync_progress_pct(
+            stored_seq,
+            head_seq,
+            stored_synced,
+            eff_total,
+            pending_ops,
+            &eff_state,
+        )
+    } else if stored_pct > 0 {
+        stored_pct
+    } else {
+        0
+    };
+
+    Ok(DeviceSyncStatus {
+        device_id,
+        device_name,
+        platform,
+        role: "client".to_string(),
+        tailnet_ip,
+        last_sync_seq: stored_seq,
+        head_seq,
+        synced_files: stored_synced,
+        total_files: eff_total,
+        progress_pct,
+        state: eff_state,
+        pending_ops,
+        app_version,
+        is_tailscale_online,
+        is_ws_connected,
+        last_seen_at,
+        updated_at,
+    })
 }
 
 fn matches_tree_prefix(note_tp: Option<&str>, filter_tp: &str) -> bool {

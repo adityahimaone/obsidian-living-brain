@@ -1,4 +1,8 @@
-import { DEFAULT_EXCLUDED_PREFIXES, SyncStatusSnapshot } from "./types";
+import {
+  DEFAULT_EXCLUDED_PREFIXES,
+  DevicePlatform,
+  SyncStatusSnapshot,
+} from "./types";
 
 const encoder = new TextEncoder();
 
@@ -240,6 +244,123 @@ export function makeRequestId(): string {
     return globalThis.crypto.randomUUID();
   }
   return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Generates a persistent UUIDv4-style device identifier using Web Crypto with safe fallback.
+ * Zero Node built-ins (safe on iOS, Android, macOS, Windows, Linux).
+ */
+export function generateDeviceId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  const randHex = (len: number) =>
+    Array.from({ length: len }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  const tsHex = Date.now().toString(16).padStart(12, "0").slice(-12);
+  return `${tsHex.slice(0, 8)}-${tsHex.slice(8, 12)}-4${randHex(3)}-a${randHex(3)}-${randHex(12)}`;
+}
+
+/**
+ * Minimal subset of Obsidian's `Platform` API so platform detection works cleanly
+ * inside Obsidian AND in unit tests without importing `obsidian`.
+ */
+export interface PlatformLike {
+  isIosApp?: boolean;
+  isAndroidApp?: boolean;
+  isMacOS?: boolean;
+  isWin?: boolean;
+  isLinux?: boolean;
+}
+
+/**
+ * Detects normalized device platform (`macos` | `windows` | `ios` | `android` | `linux`)
+ * using Obsidian's `Platform` API when available, with safe user-agent fallback for tests.
+ * Note: Mobile flags (`isIosApp`, `isAndroidApp`) are checked before desktop flags because
+ * Obsidian sets `isMacOS: true` on iOS/iPadOS devices for shortcut conventions.
+ */
+export function detectPlatform(
+  platform?: PlatformLike | null,
+  userAgent?: string
+): DevicePlatform {
+  if (platform) {
+    if (platform.isIosApp) return "ios";
+    if (platform.isAndroidApp) return "android";
+    if (platform.isMacOS) return "macos";
+    if (platform.isWin) return "windows";
+    if (platform.isLinux) return "linux";
+  }
+
+  const ua = (
+    userAgent ??
+    (typeof globalThis.navigator !== "undefined"
+      ? globalThis.navigator.userAgent || ""
+      : "")
+  ).toLowerCase();
+
+  if (ua.includes("iphone") || ua.includes("ipad") || ua.includes("ipod")) {
+    return "ios";
+  }
+  if (ua.includes("android")) {
+    return "android";
+  }
+  if (ua.includes("macintosh") || ua.includes("mac os") || ua.includes("darwin")) {
+    return "macos";
+  }
+  if (ua.includes("windows") || ua.includes("win32") || ua.includes("win64")) {
+    return "windows";
+  }
+  return "linux";
+}
+
+/**
+ * Normalizes arbitrary platform strings returned from APIs into a known `DevicePlatform`.
+ */
+export function normalizePlatform(raw: unknown): DevicePlatform {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "macos" || value === "darwin" || value === "mac") return "macos";
+  if (value === "windows" || value === "win" || value === "win32") return "windows";
+  if (value === "ios" || value === "iphone" || value === "ipad") return "ios";
+  if (value === "android") return "android";
+  return "linux";
+}
+
+export function formatPlatformLabel(platform: DevicePlatform | string): string {
+  switch (normalizePlatform(platform)) {
+    case "macos":
+      return "macOS";
+    case "windows":
+      return "Windows";
+    case "ios":
+      return "iOS";
+    case "android":
+      return "Android";
+    case "linux":
+    default:
+      return "Linux";
+  }
+}
+
+export function formatRelativeTime(iso?: string | null, nowMs: number = Date.now()): string {
+  if (!iso) return "Never";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 10) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
 }
 
 /**

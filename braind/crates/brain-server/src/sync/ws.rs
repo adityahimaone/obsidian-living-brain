@@ -14,8 +14,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use brain_core::{
-    Actor, SecurityZone, WriteRequest,
-    domain::zone::ZoneGatekeeper,
+    Actor, DeviceSyncUpsert, SecurityZone, WriteRequest,
+    domain::{frontmatter::slugify, zone::ZoneGatekeeper},
     sync_store::sha256_hex,
     tree::project_canvases_to_vault,
 };
@@ -23,8 +23,9 @@ use brain_core::{
 use crate::auth::{authenticate_bearer, authenticate_raw_token};
 use crate::state::{AppState, WsBroadcastFrame};
 use crate::web::api::{
-    execute_conflict_resolution, execute_jev_classify, execute_proposal_decision,
-    execute_triage_decision, format_conflicts, format_proposals, format_triage_items,
+    build_devices_response, execute_conflict_resolution, execute_jev_classify,
+    execute_proposal_decision, execute_triage_decision, format_conflicts, format_proposals,
+    format_triage_items,
 };
 
 // --- WebSocket Wire Frames ---
@@ -37,7 +38,30 @@ enum ClientWsFrame {
         #[serde(default)]
         device: Option<String>,
         #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
         since: Option<i64>,
+    },
+    Status {
+        #[serde(default)]
+        device_id: Option<String>,
+        device_name: String,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        last_sync_seq: i64,
+        #[serde(default)]
+        synced_files: usize,
+        #[serde(default)]
+        total_files: usize,
+        #[serde(default)]
+        pending_ops: usize,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        app_version: Option<String>,
     },
     Push {
         #[serde(default)]
@@ -125,6 +149,8 @@ enum ServerWsFrame {
 #[derive(Deserialize)]
 pub struct WsSyncQuery {
     pub device: Option<String>,
+    pub device_id: Option<String>,
+    pub platform: Option<String>,
     pub since: Option<i64>,
     pub token: Option<String>,
 }
@@ -153,10 +179,20 @@ pub async fn get_sync_ws(
         .device
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| "obsidian-device".to_string());
+    let device_id = q
+        .device_id
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| format!("ws-{}", slugify(&device)));
+    let platform = q
+        .platform
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
     let since = q.since.unwrap_or(0);
 
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, device, since, pre_authed))
-        .into_response()
+    ws.on_upgrade(move |socket| {
+        handle_ws_connection(socket, state, device, device_id, platform, since, pre_authed)
+    })
+    .into_response()
 }
 
 async fn send_frame(
@@ -227,6 +263,8 @@ async fn handle_ws_connection(
     socket: WebSocket,
     state: Arc<AppState>,
     mut device: String,
+    mut device_id: String,
+    mut platform: String,
     initial_since: i64,
     pre_authed: bool,
 ) {
@@ -234,6 +272,7 @@ async fn handle_ws_connection(
     let mut bcast_rx = state.ws_tx.subscribe();
     let mut authed = pre_authed;
     let mut last_sent_seq: i64;
+    let mut last_app_version: Option<String> = None;
 
     if authed {
         match send_catchup_deltas(&mut ws_tx_sink, &state, initial_since).await {
@@ -264,6 +303,8 @@ async fn handle_ws_connection(
             Ok(ClientWsFrame::Auth {
                 token,
                 device: auth_dev,
+                device_id: auth_dev_id,
+                platform: auth_platform,
                 since: auth_since,
             }) => {
                 if authenticate_raw_token(&state, &token).is_err() {
@@ -280,6 +321,14 @@ async fn handle_ws_connection(
                 authed = true;
                 if let Some(d) = auth_dev.filter(|s| !s.trim().is_empty()) {
                     device = d;
+                }
+                if let Some(id) = auth_dev_id.filter(|s| !s.trim().is_empty()) {
+                    device_id = id;
+                } else if device_id == "ws-obsidian-device" {
+                    device_id = format!("ws-{}", slugify(&device));
+                }
+                if let Some(p) = auth_platform.filter(|s| !s.trim().is_empty()) {
+                    platform = p;
                 }
                 let start_since = auth_since.unwrap_or(initial_since);
                 match send_catchup_deltas(&mut ws_tx_sink, &state, start_since).await {
@@ -311,6 +360,26 @@ async fn handle_ws_connection(
         return;
     }
 
+    state.register_ws_device(&device_id);
+    if let Ok(dev_status) = state.db.upsert_device_status(
+        &DeviceSyncUpsert {
+            device_id: device_id.clone(),
+            device_name: device.clone(),
+            platform: platform.clone(),
+            tailnet_ip: None,
+            last_sync_seq: last_sent_seq,
+            synced_files: 0,
+            total_files: 0,
+            pending_ops: 0,
+            state: "synced".to_string(),
+            app_version: None,
+            is_tailscale_online: None,
+        },
+        true,
+    ) {
+        state.emit_device_sync_updated(&dev_status);
+    }
+
     loop {
         tokio::select! {
             incoming = ws_rx.next() => {
@@ -318,9 +387,25 @@ async fn handle_ws_connection(
                     Some(Ok(Message::Text(txt))) => {
                         let parsed = serde_json::from_str::<ClientWsFrame>(&txt);
                         match parsed {
-                            Ok(ClientWsFrame::Auth { device: auth_dev, since: auth_since, .. }) => {
+                            Ok(ClientWsFrame::Auth {
+                                device: auth_dev,
+                                device_id: auth_dev_id,
+                                platform: auth_platform,
+                                since: auth_since,
+                                ..
+                            }) => {
                                 if let Some(d) = auth_dev.filter(|s| !s.trim().is_empty()) {
                                     device = d;
+                                }
+                                if let Some(id) = auth_dev_id.filter(|s| !s.trim().is_empty())
+                                    && id != device_id
+                                {
+                                    state.unregister_ws_device(&device_id);
+                                    device_id = id;
+                                    state.register_ws_device(&device_id);
+                                }
+                                if let Some(p) = auth_platform.filter(|s| !s.trim().is_empty()) {
+                                    platform = p;
                                 }
                                 if let Some(s) = auth_since
                                     && s < last_sent_seq
@@ -330,6 +415,54 @@ async fn handle_ws_connection(
                                     && let Ok(h) = send_catchup_deltas(&mut ws_tx_sink, &state, s).await
                                 {
                                     last_sent_seq = last_sent_seq.max(h);
+                                }
+                            }
+                            Ok(ClientWsFrame::Status {
+                                device_id: status_dev_id,
+                                device_name,
+                                platform: status_platform,
+                                last_sync_seq,
+                                synced_files,
+                                total_files,
+                                pending_ops,
+                                state: status_state,
+                                app_version,
+                            }) => {
+                                if !device_name.trim().is_empty() {
+                                    device = device_name.trim().to_string();
+                                }
+                                if let Some(id) = status_dev_id.filter(|s| !s.trim().is_empty())
+                                    && id != device_id
+                                {
+                                    state.unregister_ws_device(&device_id);
+                                    device_id = id;
+                                    state.register_ws_device(&device_id);
+                                }
+                                if let Some(p) = status_platform.filter(|s| !s.trim().is_empty()) {
+                                    platform = p;
+                                }
+                                if app_version.is_some() {
+                                    last_app_version = app_version.clone();
+                                }
+                                let eff_seq = last_sync_seq.max(0);
+                                last_sent_seq = last_sent_seq.max(eff_seq);
+                                if let Ok(dev_status) = state.db.upsert_device_status(
+                                    &DeviceSyncUpsert {
+                                        device_id: device_id.clone(),
+                                        device_name: device.clone(),
+                                        platform: platform.clone(),
+                                        tailnet_ip: None,
+                                        last_sync_seq: eff_seq,
+                                        synced_files,
+                                        total_files,
+                                        pending_ops,
+                                        state: status_state.unwrap_or_else(|| "synced".to_string()),
+                                        app_version: last_app_version.clone(),
+                                        is_tailscale_online: None,
+                                    },
+                                    true,
+                                ) {
+                                    state.emit_device_sync_updated(&dev_status);
                                 }
                             }
                             Ok(ClientWsFrame::Ping) => {
@@ -373,6 +506,29 @@ async fn handle_ws_connection(
                                         };
                                         if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
                                             break;
+                                        }
+                                        last_sent_seq = last_sent_seq.max(out.sync_seq);
+                                        if let Ok(dev_status) = state.db.upsert_device_status(
+                                            &DeviceSyncUpsert {
+                                                device_id: device_id.clone(),
+                                                device_name: device.clone(),
+                                                platform: platform.clone(),
+                                                tailnet_ip: None,
+                                                last_sync_seq: last_sent_seq,
+                                                synced_files: 0,
+                                                total_files: 0,
+                                                pending_ops: 0,
+                                                state: if out.conflict_fork_path.is_some() {
+                                                    "conflict".to_string()
+                                                } else {
+                                                    "synced".to_string()
+                                                },
+                                                app_version: last_app_version.clone(),
+                                                is_tailscale_online: None,
+                                            },
+                                            true,
+                                        ) {
+                                            state.emit_device_sync_updated(&dev_status);
                                         }
                                         if !out.was_noop {
                                             let saved = state.store.read_raw_file(&out.rel_path).ok();
@@ -424,6 +580,7 @@ async fn handle_ws_connection(
                                         if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
                                             break;
                                         }
+                                        last_sent_seq = last_sent_seq.max(seq);
                                         state.notify_note_delete(&rel_path, seq, &actor, Some(eff_dev));
                                     }
                                     Ok(None) => {
@@ -472,6 +629,7 @@ async fn handle_ws_connection(
                                         if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
                                             break;
                                         }
+                                        last_sent_seq = last_sent_seq.max(seq);
                                         state.notify_note_rename(&old_path, &rel_path, seq, &actor, Some(eff_dev));
                                     }
                                     Err(err) => {
@@ -561,6 +719,11 @@ async fn handle_ws_connection(
                 }
             }
         }
+    }
+
+    state.unregister_ws_device(&device_id);
+    if let Ok(Some(dev_status)) = state.db.mark_device_offline(&device_id) {
+        state.emit_device_sync_updated(&dev_status);
     }
 }
 
@@ -830,6 +993,16 @@ pub async fn plugin_post_conflict_resolve(
         return err.into_response();
     }
     execute_conflict_resolution(&state, id, &body.resolution, body.merged_content.as_deref())
+}
+
+pub async fn plugin_get_devices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    build_devices_response(&state)
 }
 
 pub async fn plugin_post_tree_rebuild(

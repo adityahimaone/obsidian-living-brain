@@ -4,7 +4,18 @@ import { brainApi } from '@/lib/api';
 import { colorForDomain, formatRelativeTime, maturityLabel } from '@/lib/format';
 import { Link, useRouter } from '@/lib/router';
 import type { CanvasSummary, NoteSummary, StudioActivityResponse } from '@/types/brain';
-import { IconCanvas, IconGlobe, IconGraph, IconLock, IconPlus, IconTree } from '@/components/Icons';
+import { DitherAtmosphere, DitherSkeleton } from '@/components/DitherSurface';
+import { DeviceSyncPanel } from '@/components/DeviceSyncPanel';
+import { UiButton, UiField, UiFieldLabel, UiInput } from '@/components/ui';
+import {
+  IconCanvas,
+  IconGlobe,
+  IconGraph,
+  IconLock,
+  IconPlus,
+  IconStar,
+  IconTree,
+} from '@/components/Icons';
 
 export function HomePage() {
   const { auth, tree, dataVersion, pushToast, bumpDataVersion } = useBrain();
@@ -17,7 +28,6 @@ export function HomePage() {
   const [conflictCount, setConflictCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Quick capture state (Owner only)
   const [captureTitle, setCaptureTitle] = useState('');
   const [captureBody, setCaptureBody] = useState('');
   const [captureBusy, setCaptureBusy] = useState(false);
@@ -27,36 +37,21 @@ export function HomePage() {
     setLoading(true);
     const load = async () => {
       try {
-        if (auth.is_owner) {
-          const [noteList, canvasList, act, tr, pr, cf] = await Promise.all([
-            brainApi.listNotes({ limit: 18 }),
-            brainApi.listCanvases().catch(() => []),
-            brainApi.getStudioActivity().catch(() => null),
-            brainApi.listTriage().catch(() => []),
-            brainApi.listProposals().catch(() => []),
-            brainApi.listConflicts().catch(() => []),
-          ]);
-          if (!cancelled) {
-            setNotes(noteList);
-            setCanvases(canvasList);
-            setActivity(act);
-            setTriageCount(act?.counts?.triage_pending ?? tr.filter((t) => t.status === 'PENDING').length);
-            setProposalCount(act?.counts?.proposals_open ?? pr.filter((p) => p.status === 'OPEN').length);
-            setConflictCount(act?.counts?.conflicts_open ?? cf.filter((c) => !c.resolved_at).length);
-          }
-        } else {
-          const [noteList, canvasList] = await Promise.all([
-            brainApi.listNotes({ limit: 18 }),
-            brainApi.listCanvases().catch(() => []),
-          ]);
-          if (!cancelled) {
-            setNotes(noteList);
-            setCanvases(canvasList);
-            setActivity(null);
-            setTriageCount(null);
-            setProposalCount(null);
-            setConflictCount(null);
-          }
+        const [noteList, canvasList, act, tr, pr, cf] = await Promise.all([
+          brainApi.listNotes({ limit: 18 }),
+          brainApi.listCanvases().catch(() => []),
+          brainApi.getStudioActivity().catch(() => null),
+          brainApi.listTriage().catch(() => []),
+          brainApi.listProposals().catch(() => []),
+          brainApi.listConflicts().catch(() => []),
+        ]);
+        if (!cancelled) {
+          setNotes(noteList);
+          setCanvases(canvasList);
+          setActivity(act);
+          setTriageCount(act?.counts?.triage_pending ?? tr.filter((t) => t.status === 'PENDING').length);
+          setProposalCount(act?.counts?.proposals_open ?? pr.filter((p) => p.status === 'OPEN').length);
+          setConflictCount(act?.counts?.conflicts_open ?? cf.filter((c) => !c.resolved_at).length);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -108,116 +103,119 @@ export function HomePage() {
 
   return (
     <div className="page-wrap">
-      <div className="page-header">
-        <div>
-          <div className="eyebrow">
-            {auth.is_owner ? 'Owner Control Plane · Private + Public Vault' : 'Public Digital Garden · Zero-Leak Read Only'}
+      <header className="dashboard-hero">
+        <DitherAtmosphere variant="hero" />
+        <div className="dashboard-hero-inner">
+          <div>
+            <div className="eyebrow">Owner Control Plane · Private Vault Locked &amp; Verified</div>
+            <h1 className="page-title">Living Brain Dashboard</h1>
+            <p className="page-subtitle">
+              Canonical Markdown vault indexed in SQLite WAL, classified by Jev System-1, and synced
+              sub-50ms across your Tailscale device mesh.
+            </p>
           </div>
-          <h1 className="page-title">
-            {auth.is_owner ? 'Living Brain Dashboard' : 'Living Knowledge Garden'}
-          </h1>
-          <p className="page-subtitle">
-            {auth.is_owner
-              ? 'Canonical Markdown vault indexed in SQLite WAL, classified by Jev System-1, and synced sub-50ms over Tailscale.'
-              : 'Evergreen architecture notes, engineering playbooks, and spatial knowledge trees published selectively from the canonical vault.'}
-          </p>
-        </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <Link to="/tree" className="btn">
-            <IconTree size={14} />
-            <span>Explore Tree</span>
-          </Link>
-          <Link to="/graph" className="btn">
-            <IconGraph size={14} />
-            <span>Open Graph</span>
-          </Link>
-          {canvases[0] && (
-            <Link to={`/canvas/${encodeURIComponent(canvases[0].slug)}`} className="btn">
-              <IconCanvas size={14} />
-              <span>Canvas</span>
+          <div className="dashboard-hero-actions">
+            <Link to="/tree" className="btn">
+              <IconTree size={14} />
+              <span>Explore Tree</span>
             </Link>
-          )}
+            <Link to="/graph" className="btn">
+              <IconGraph size={14} />
+              <span>Open Graph</span>
+            </Link>
+            {canvases[0] && (
+              <Link to={`/canvas/${encodeURIComponent(canvases[0].slug)}`} className="btn">
+                <IconCanvas size={14} />
+                <span>Canvas</span>
+              </Link>
+            )}
+          </div>
         </div>
+      </header>
+
+      <div className="grid-stats">
+        <Link to="/studio/triage" className="stat-card">
+          <span className="stat-label">00-Inbox</span>
+          <span className="stat-value tabular">{inboxCount ?? '—'}</span>
+          <span className="stat-hint">Unfiled notes awaiting Jev</span>
+        </Link>
+        <Link to="/studio/triage" className="stat-card">
+          <span className="stat-label">Pending Triage</span>
+          <span
+            className="stat-value tabular"
+            style={{ color: (triageCount ?? 0) > 0 ? 'var(--accent)' : undefined }}
+          >
+            {triageCount ?? '—'}
+          </span>
+          <span className="stat-hint">Confidence &lt; 0.85 or sensitive</span>
+        </Link>
+        <Link to="/studio/agents" className="stat-card">
+          <span className="stat-label">Open Proposals</span>
+          <span
+            className="stat-value tabular"
+            style={{ color: (proposalCount ?? 0) > 0 ? 'var(--warn)' : undefined }}
+          >
+            {proposalCount ?? '—'}
+          </span>
+          <span className="stat-hint">Agent diffs on human notes</span>
+        </Link>
+        <Link to="/studio/conflicts" className="stat-card">
+          <span className="stat-label">Conflict Forks</span>
+          <span
+            className="stat-value tabular"
+            style={{ color: (conflictCount ?? 0) > 0 ? 'var(--danger)' : undefined }}
+          >
+            {conflictCount ?? '—'}
+          </span>
+          <span className="stat-hint">_system/_conflicts/*.conflict.md</span>
+        </Link>
       </div>
 
-      {auth.is_owner && (
-        <>
-          <div className="grid-stats">
-            <Link to="/studio/triage" className="stat-card">
-              <span className="stat-label">00-Inbox</span>
-              <span className="stat-value tabular">{inboxCount ?? '—'}</span>
-              <span className="stat-hint">Unfiled notes awaiting Jev</span>
-            </Link>
-            <Link to="/studio/triage" className="stat-card">
-              <span className="stat-label">Pending Triage</span>
-              <span
-                className="stat-value tabular"
-                style={{ color: (triageCount ?? 0) > 0 ? 'var(--accent)' : undefined }}
-              >
-                {triageCount ?? '—'}
-              </span>
-              <span className="stat-hint">Confidence &lt; 0.85 or sensitive</span>
-            </Link>
-            <Link to="/studio/agents" className="stat-card">
-              <span className="stat-label">Open Proposals</span>
-              <span
-                className="stat-value tabular"
-                style={{ color: (proposalCount ?? 0) > 0 ? 'var(--warn)' : undefined }}
-              >
-                {proposalCount ?? '—'}
-              </span>
-              <span className="stat-hint">Agent diffs on human notes</span>
-            </Link>
-            <Link to="/studio/conflicts" className="stat-card">
-              <span className="stat-label">Conflict Forks</span>
-              <span
-                className="stat-value tabular"
-                style={{ color: (conflictCount ?? 0) > 0 ? 'var(--danger)' : undefined }}
-              >
-                {conflictCount ?? '—'}
-              </span>
-              <span className="stat-hint">_system/_conflicts/*.conflict.md</span>
-            </Link>
-          </div>
+      {/* Per-Device Live Sync Progress & Telemetry */}
+      <div style={{ marginBottom: 24 }}>
+        <DeviceSyncPanel />
+      </div>
 
-          <section className="panel" style={{ marginBottom: 28 }}>
-            <div className="panel-head">
-              <h2 className="panel-title">Quick Capture → 00-Inbox/</h2>
-              <span className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
-                Auto-triggers Jev Choice / Score / Noul
-              </span>
-            </div>
-            <form
-              onSubmit={handleQuickCapture}
-              style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
-            >
-              <input
-                type="text"
-                className="input-field"
-                placeholder="Note title (e.g. Cloudflare Origin TLS renewal checklist)"
-                value={captureTitle}
-                onChange={(e) => setCaptureTitle(e.target.value)}
-              />
-              <textarea
-                className="textarea-field mono"
-                placeholder="Write Markdown, [[wikilinks]], or #tags — drops straight into 00-Inbox/..."
-                value={captureBody}
-                onChange={(e) => setCaptureBody(e.target.value)}
-              />
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span className="pill pill-private">
-                  <IconLock size={11} />
-                  zone: private (default-deny)
-                </span>
-                <button type="submit" className="btn btn-primary" disabled={captureBusy}>
-                  <IconPlus size={14} />
-                  <span>{captureBusy ? 'Saving...' : 'Capture to Inbox'}</span>
-                </button>
-              </div>
-            </form>
-          </section>
-        </>
-      )}
+      <section className="panel" style={{ marginBottom: 28 }}>
+        <div className="panel-head">
+          <h2 className="panel-title">Quick Capture → 00-Inbox/</h2>
+          <span className="mono" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
+            Auto-triggers Jev Choice / Score / Noul
+          </span>
+        </div>
+        <form
+          onSubmit={handleQuickCapture}
+          style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}
+        >
+          <UiField name="capture-title">
+            <UiFieldLabel>Note Title</UiFieldLabel>
+            <UiInput
+              placeholder="e.g. Cloudflare Origin TLS renewal checklist"
+              value={captureTitle}
+              onValueChange={setCaptureTitle}
+            />
+          </UiField>
+          <UiField name="capture-body">
+            <UiFieldLabel>Markdown Body</UiFieldLabel>
+            <textarea
+              className="textarea-field mono"
+              placeholder="Write Markdown, [[wikilinks]], or #tags — drops straight into 00-Inbox/..."
+              value={captureBody}
+              onChange={(e) => setCaptureBody(e.target.value)}
+            />
+          </UiField>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span className="pill pill-private">
+              <IconLock size={11} />
+              zone: private (default-deny)
+            </span>
+            <UiButton type="submit" variant="primary" disabled={captureBusy}>
+              <IconPlus size={14} />
+              <span>{captureBusy ? 'Saving...' : 'Capture to Inbox'}</span>
+            </UiButton>
+          </div>
+        </form>
+      </section>
 
       {tree && tree.roots.length > 0 && (
         <section style={{ marginBottom: 28 }}>
@@ -249,7 +247,10 @@ export function HomePage() {
                       </span>
                     ))}
                     {root.avg_maturity != null && (
-                      <span className="pill tabular">★ {root.avg_maturity.toFixed(1)}</span>
+                      <span className="pill tabular">
+                        <IconStar size={11} />
+                        {root.avg_maturity.toFixed(1)}
+                      </span>
                     )}
                   </div>
                 </Link>
@@ -261,16 +262,18 @@ export function HomePage() {
 
       <section className="panel">
         <div className="panel-head">
-          <h2 className="panel-title">
-            {auth.is_owner ? 'Recent Vault Notes' : 'Recent Public Garden Notes'}
-          </h2>
+          <h2 className="panel-title">Recent Vault Notes</h2>
           <span className="mono tabular" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
             {notes.length} shown
           </span>
         </div>
 
         {loading && notes.length === 0 ? (
-          <div className="empty-state">Loading notes from braind...</div>
+          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <DitherSkeleton height={16} width="52%" />
+            <DitherSkeleton height={16} width="68%" />
+            <DitherSkeleton height={16} width="46%" />
+          </div>
         ) : notes.length === 0 ? (
           <div className="empty-state">No notes indexed yet.</div>
         ) : (

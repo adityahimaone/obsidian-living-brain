@@ -36,7 +36,13 @@ pub struct BrainConfig {
     #[serde(default)]
     pub owner_email: Option<String>,
     #[serde(default)]
+    pub owner_password_hash: Option<String>,
+    #[serde(default)]
     pub owner_dev_token: Option<String>,
+    #[serde(default)]
+    pub webauthn_rp_id: Option<String>,
+    #[serde(default)]
+    pub webauthn_rp_origin: Option<String>,
     #[serde(default = "default_session_secret")]
     pub session_secret: String,
     #[serde(default = "default_public_origin")]
@@ -115,7 +121,10 @@ impl Default for BrainConfig {
             embedding_api_key: None,
             embedding_api_url: None,
             owner_email: None,
+            owner_password_hash: None,
             owner_dev_token: None,
+            webauthn_rp_id: None,
+            webauthn_rp_origin: None,
             session_secret: default_session_secret(),
             public_origin: default_public_origin(),
             git_debounce_secs: default_git_debounce_secs(),
@@ -195,9 +204,21 @@ impl BrainConfig {
             && !v.is_empty() {
                 self.owner_email = Some(v);
             }
+        if let Ok(v) = env::var("BRAIN_OWNER_PASSWORD_HASH")
+            && !v.is_empty() {
+                self.owner_password_hash = Some(v);
+            }
         if let Ok(v) = env::var("BRAIN_OWNER_DEV_TOKEN")
             && !v.is_empty() {
                 self.owner_dev_token = Some(v);
+            }
+        if let Ok(v) = env::var("BRAIN_WEBAUTHN_RP_ID")
+            && !v.is_empty() {
+                self.webauthn_rp_id = Some(v);
+            }
+        if let Ok(v) = env::var("BRAIN_WEBAUTHN_RP_ORIGIN")
+            && !v.is_empty() {
+                self.webauthn_rp_origin = Some(v);
             }
         if let Ok(v) = env::var("BRAIN_SESSION_SECRET")
             && !v.is_empty() {
@@ -240,6 +261,46 @@ impl BrainConfig {
             }
             _ => false,
         }
+    }
+
+    pub fn has_password_auth(&self) -> bool {
+        self.owner_password_hash
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn effective_webauthn_rp_origin(&self) -> String {
+        self.webauthn_rp_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.public_origin.trim())
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    pub fn effective_webauthn_rp_id(&self) -> String {
+        if let Some(id) = self
+            .webauthn_rp_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+        let origin = self.effective_webauthn_rp_origin();
+        let stripped = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or(&origin);
+        let host_port = stripped.split('/').next().unwrap_or("localhost");
+        let host = host_port
+            .split(':')
+            .next()
+            .filter(|h| !h.is_empty())
+            .unwrap_or("localhost");
+        host.to_string()
     }
 }
 

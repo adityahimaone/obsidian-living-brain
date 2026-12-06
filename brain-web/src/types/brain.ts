@@ -16,7 +16,47 @@ export interface AuthSession {
   authenticated: boolean;
   is_owner: boolean;
   email?: string;
-  auth_method?: 'passkey' | 'oauth' | 'dev_token' | string;
+  auth_method?: 'passkey' | 'password' | 'oauth' | 'dev_token' | string;
+  has_passkeys?: boolean;
+  passkey_count?: number;
+  password_enabled?: boolean;
+}
+
+export interface PasskeyRecord {
+  id: number;
+  credential_id: string;
+  label: string | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export type DevicePlatform = 'macos' | 'windows' | 'android' | 'ios' | 'linux';
+export type DeviceSyncState = 'synced' | 'syncing' | 'behind' | 'offline' | 'conflict';
+
+export interface DeviceSyncStatus {
+  device_id: string;
+  device_name: string;
+  platform: DevicePlatform | string;
+  role: 'hub' | 'client' | string;
+  tailnet_ip: string | null;
+  last_sync_seq: number;
+  head_seq: number;
+  synced_files: number;
+  total_files: number;
+  progress_pct: number;
+  state: DeviceSyncState;
+  pending_ops: number;
+  app_version: string | null;
+  is_tailscale_online: boolean;
+  is_ws_connected: boolean;
+  last_seen_at: string;
+  updated_at: string;
+}
+
+export interface DevicesResponse {
+  head_seq: number;
+  total_files: number;
+  devices: DeviceSyncStatus[];
 }
 
 export interface NoteSummary {

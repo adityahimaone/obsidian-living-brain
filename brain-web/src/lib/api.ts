@@ -3,12 +3,15 @@ import type {
   BrainSseEvent,
   CanvasSummary,
   ConflictFork,
+  DeviceSyncStatus,
+  DevicesResponse,
   GraphResponse,
   JsonCanvasDocument,
   KnowledgeTreeNode,
   KnowledgeTreeResponse,
   NoteDetail,
   NoteSummary,
+  PasskeyRecord,
   SearchHit,
   StagedProposal,
   StudioActivityResponse,
@@ -226,96 +229,396 @@ function bufToB64url(buf: ArrayBuffer | Uint8Array): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function normalizeAuthSession(raw: Record<string, unknown>, fallbackMethod?: string): AuthSession {
+  const authenticated = Boolean(raw.authenticated ?? raw.is_owner ?? false);
+  const isOwner = Boolean(raw.is_owner ?? authenticated);
+  const passkeyCount = typeof raw.passkey_count === 'number' ? raw.passkey_count : 0;
+  return {
+    authenticated,
+    is_owner: isOwner,
+    email: raw.email ? String(raw.email) : undefined,
+    auth_method: raw.auth_method ? String(raw.auth_method) : fallbackMethod,
+    has_passkeys: raw.has_passkeys != null ? Boolean(raw.has_passkeys) : passkeyCount > 0,
+    passkey_count: passkeyCount,
+    password_enabled: raw.password_enabled != null ? Boolean(raw.password_enabled) : true,
+  };
+}
+
+function normalizePasskeyRecord(raw: Record<string, unknown>): PasskeyRecord {
+  return {
+    id: Number(raw.id ?? 0),
+    credential_id: String(raw.credential_id ?? ''),
+    label: raw.label != null ? String(raw.label) : null,
+    created_at: String(raw.created_at ?? ''),
+    last_used_at: raw.last_used_at != null ? String(raw.last_used_at) : null,
+  };
+}
+
+export function normalizeDeviceSyncStatus(raw: Record<string, unknown>): DeviceSyncStatus {
+  const stateRaw = String(raw.state ?? 'offline').toLowerCase();
+  const state: DeviceSyncStatus['state'] =
+    stateRaw === 'synced' ||
+    stateRaw === 'syncing' ||
+    stateRaw === 'behind' ||
+    stateRaw === 'conflict' ||
+    stateRaw === 'offline'
+      ? stateRaw
+      : 'offline';
+  return {
+    device_id: String(raw.device_id ?? raw.id ?? ''),
+    device_name: String(raw.device_name ?? raw.name ?? 'Unknown device'),
+    platform: String(raw.platform ?? 'linux'),
+    role: String(raw.role ?? 'client'),
+    tailnet_ip: raw.tailnet_ip != null ? String(raw.tailnet_ip) : null,
+    last_sync_seq: Number(raw.last_sync_seq ?? 0),
+    head_seq: Number(raw.head_seq ?? 0),
+    synced_files: Number(raw.synced_files ?? 0),
+    total_files: Number(raw.total_files ?? 0),
+    progress_pct: Math.max(0, Math.min(100, Number(raw.progress_pct ?? 0))),
+    state,
+    pending_ops: Number(raw.pending_ops ?? 0),
+    app_version: raw.app_version != null ? String(raw.app_version) : null,
+    is_tailscale_online: Boolean(raw.is_tailscale_online ?? false),
+    is_ws_connected: Boolean(raw.is_ws_connected ?? false),
+    last_seen_at: String(raw.last_seen_at ?? raw.updated_at ?? ''),
+    updated_at: String(raw.updated_at ?? raw.last_seen_at ?? ''),
+  };
+}
+
+function defaultPasskeyLabel(): string {
+  const ua = navigator.userAgent || '';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'MacBook Touch ID';
+  if (/iPhone/i.test(ua)) return 'iPhone Face ID';
+  if (/iPad/i.test(ua)) return 'iPad Biometrics';
+  if (/Android/i.test(ua)) return 'Android Passkey';
+  if (/Windows/i.test(ua)) return 'Windows Hello';
+  return 'Browser Passkey';
+}
+
 export const brainApi = {
   async getAuthMe(): Promise<AuthSession> {
     if (IS_DEMO_MODE) {
       const m = await import('./demoData');
-      return m.demoAuthState(demoOwnerFlag);
+      return { ...m.demoAuthState(demoOwnerFlag), has_passkeys: false, passkey_count: 0, password_enabled: true };
     }
     try {
       const raw = await fetchJson<Record<string, unknown>>('/api/auth/me');
-      const isOwner = Boolean(raw.is_owner ?? raw.authenticated ?? false);
-      return {
-        authenticated: Boolean(raw.authenticated ?? isOwner),
-        is_owner: isOwner,
-        email: raw.email ? String(raw.email) : undefined,
-        auth_method: raw.auth_method ? String(raw.auth_method) : undefined,
-      };
+      return normalizeAuthSession(raw);
     } catch {
-      return { authenticated: false, is_owner: false };
+      return {
+        authenticated: false,
+        is_owner: false,
+        has_passkeys: false,
+        passkey_count: 0,
+        password_enabled: true,
+      };
     }
+  },
+
+  async loginWithPassword(password: string): Promise<AuthSession> {
+    if (IS_DEMO_MODE) {
+      demoOwnerFlag = true;
+      const m = await import('./demoData');
+      return { ...m.demoAuthState(true), auth_method: 'password', has_passkeys: false, passkey_count: 0, password_enabled: true };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+    return normalizeAuthSession({ ...raw, authenticated: true, is_owner: true }, 'password');
   },
 
   async devLogin(token: string): Promise<AuthSession> {
     if (IS_DEMO_MODE) {
       demoOwnerFlag = true;
       const m = await import('./demoData');
-      return m.demoAuthState(true);
+      return { ...m.demoAuthState(true), has_passkeys: false, passkey_count: 0, password_enabled: true };
     }
     const raw = await fetchJson<Record<string, unknown>>('/api/auth/dev-login', {
       method: 'POST',
       body: JSON.stringify({ token }),
     });
-    return {
-      authenticated: true,
-      is_owner: Boolean(raw.is_owner ?? true),
-      email: raw.email ? String(raw.email) : undefined,
-      auth_method: 'dev_token',
-    };
+    return normalizeAuthSession({ ...raw, authenticated: true, is_owner: true }, 'dev_token');
   },
 
   async passkeyLogin(): Promise<AuthSession> {
     if (IS_DEMO_MODE) {
       demoOwnerFlag = true;
       const m = await import('./demoData');
-      return m.demoAuthState(true);
+      return { ...m.demoAuthState(true), auth_method: 'passkey', has_passkeys: true, passkey_count: 1, password_enabled: true };
     }
-    if (!window.PublicKeyCredential) {
-      throw new ApiError(400, 'WebAuthn Passkeys are not supported in this browser.');
+    if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+      throw new ApiError(400, 'Biometric Passkeys (WebAuthn) are not supported in this browser.');
     }
-    const startResp = await fetchJson<Record<string, unknown>>('/api/auth/passkey/start', {
+    const startResp = await fetchJson<Record<string, unknown>>('/api/auth/passkey/login/start', {
       method: 'POST',
       body: JSON.stringify({}),
     });
+    const challengeId = String(startResp.challenge_id ?? '');
     const pkRaw = (startResp.publicKey ?? startResp.options ?? startResp) as Record<string, unknown>;
     const challenge = String(pkRaw.challenge ?? '');
     const allowCredentials = asArray<Record<string, unknown>>(pkRaw.allowCredentials).map((c) => ({
       type: 'public-key' as const,
       id: b64urlToBuf(String(c.id)),
+      ...(Array.isArray(c.transports) ? { transports: c.transports as AuthenticatorTransport[] } : {}),
     }));
-    const credential = (await navigator.credentials.get({
-      publicKey: {
-        challenge: b64urlToBuf(challenge),
-        rpId: pkRaw.rpId ? String(pkRaw.rpId) : window.location.hostname,
-        allowCredentials: allowCredentials.length ? allowCredentials : undefined,
-        userVerification: 'preferred',
-        timeout: Number(pkRaw.timeout ?? 60_000),
-      },
-    })) as PublicKeyCredential | null;
+
+    let credential: PublicKeyCredential | null = null;
+    try {
+      credential = (await navigator.credentials.get({
+        publicKey: {
+          challenge: b64urlToBuf(challenge),
+          rpId: pkRaw.rpId ? String(pkRaw.rpId) : window.location.hostname,
+          allowCredentials: allowCredentials.length ? allowCredentials : undefined,
+          userVerification: (pkRaw.userVerification as UserVerificationRequirement) || 'preferred',
+          timeout: Number(pkRaw.timeout ?? 60_000),
+        },
+      })) as PublicKeyCredential | null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        throw new ApiError(400, 'Biometric prompt was cancelled or timed out.');
+      }
+      throw err;
+    }
 
     if (!credential) {
-      throw new ApiError(400, 'Passkey prompt cancelled.');
+      throw new ApiError(400, 'Passkey sign-in cancelled.');
     }
     const resp = credential.response as AuthenticatorAssertionResponse;
-    const finishRaw = await fetchJson<Record<string, unknown>>('/api/auth/passkey/finish', {
+    const finishRaw = await fetchJson<Record<string, unknown>>('/api/auth/passkey/login/finish', {
       method: 'POST',
       body: JSON.stringify({
-        id: credential.id,
-        rawId: bufToB64url(credential.rawId),
-        type: credential.type,
-        response: {
-          authenticatorData: bufToB64url(resp.authenticatorData),
-          clientDataJSON: bufToB64url(resp.clientDataJSON),
-          signature: bufToB64url(resp.signature),
-          userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : null,
+        challenge_id: challengeId,
+        credential: {
+          id: credential.id,
+          rawId: bufToB64url(credential.rawId),
+          type: credential.type,
+          response: {
+            authenticatorData: bufToB64url(resp.authenticatorData),
+            clientDataJSON: bufToB64url(resp.clientDataJSON),
+            signature: bufToB64url(resp.signature),
+            userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : null,
+          },
+          extensions: {},
+        },
+      }),
+    });
+    return normalizeAuthSession({ ...finishRaw, authenticated: true, is_owner: true }, 'passkey');
+  },
+
+  async registerPasskey(label?: string): Promise<{ passkey: PasskeyRecord; passkey_count: number }> {
+    const cleanLabel = label?.trim() || defaultPasskeyLabel();
+    if (IS_DEMO_MODE) {
+      return {
+        passkey: {
+          id: Date.now(),
+          credential_id: 'demo-cred',
+          label: cleanLabel,
+          created_at: new Date().toISOString(),
+          last_used_at: null,
+        },
+        passkey_count: 1,
+      };
+    }
+    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+      throw new ApiError(400, 'Biometric Passkeys (WebAuthn) are not supported in this browser.');
+    }
+    const startResp = await fetchJson<Record<string, unknown>>('/api/auth/passkey/register/start', {
+      method: 'POST',
+      body: JSON.stringify({ label: cleanLabel }),
+    });
+    const challengeId = String(startResp.challenge_id ?? '');
+    const pkRaw = (startResp.publicKey ?? startResp.options ?? startResp) as Record<string, unknown>;
+    const rpRaw = (pkRaw.rp ?? {}) as Record<string, unknown>;
+    const userRaw = (pkRaw.user ?? {}) as Record<string, unknown>;
+    const excludeCredentials = asArray<Record<string, unknown>>(pkRaw.excludeCredentials).map((c) => ({
+      type: 'public-key' as const,
+      id: b64urlToBuf(String(c.id)),
+      ...(Array.isArray(c.transports) ? { transports: c.transports as AuthenticatorTransport[] } : {}),
+    }));
+
+    const pubKeyCredParams = asArray<Record<string, unknown>>(pkRaw.pubKeyCredParams).map((p) => ({
+      type: 'public-key' as const,
+      alg: Number(p.alg ?? -7),
+    }));
+
+    let credential: PublicKeyCredential | null = null;
+    try {
+      credential = (await navigator.credentials.create({
+        publicKey: {
+          challenge: b64urlToBuf(String(pkRaw.challenge ?? '')),
+          rp: {
+            id: rpRaw.id ? String(rpRaw.id) : window.location.hostname,
+            name: rpRaw.name ? String(rpRaw.name) : 'Living Brain',
+          },
+          user: {
+            id: b64urlToBuf(String(userRaw.id ?? '')),
+            name: String(userRaw.name ?? 'owner'),
+            displayName: String(userRaw.displayName ?? userRaw.name ?? 'Vault Owner'),
+          },
+          pubKeyCredParams: pubKeyCredParams.length
+            ? pubKeyCredParams
+            : [
+                { type: 'public-key', alg: -7 },
+                { type: 'public-key', alg: -257 },
+              ],
+          timeout: Number(pkRaw.timeout ?? 60_000),
+          attestation: (pkRaw.attestation as AttestationConveyancePreference) || 'none',
+          excludeCredentials: excludeCredentials.length ? excludeCredentials : undefined,
+          authenticatorSelection: (pkRaw.authenticatorSelection as AuthenticatorSelectionCriteria) || {
+            residentKey: 'preferred',
+            userVerification: 'preferred',
+          },
+        },
+      })) as PublicKeyCredential | null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        throw new ApiError(400, 'Biometric registration was cancelled or timed out.');
+      }
+      if (err instanceof DOMException && err.name === 'InvalidStateError') {
+        throw new ApiError(409, 'This authenticator already has a passkey registered for this vault.');
+      }
+      throw err;
+    }
+
+    if (!credential) {
+      throw new ApiError(400, 'Passkey registration cancelled.');
+    }
+    const resp = credential.response as AuthenticatorAttestationResponse;
+    const transports = typeof resp.getTransports === 'function' ? resp.getTransports() : undefined;
+    const finishRaw = await fetchJson<Record<string, unknown>>('/api/auth/passkey/register/finish', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge_id: challengeId,
+        label: cleanLabel,
+        credential: {
+          id: credential.id,
+          rawId: bufToB64url(credential.rawId),
+          type: credential.type,
+          response: {
+            attestationObject: bufToB64url(resp.attestationObject),
+            clientDataJSON: bufToB64url(resp.clientDataJSON),
+            ...(transports ? { transports } : {}),
+          },
+          extensions: {},
         },
       }),
     });
     return {
-      authenticated: true,
-      is_owner: Boolean(finishRaw.is_owner ?? true),
-      email: finishRaw.email ? String(finishRaw.email) : undefined,
-      auth_method: 'passkey',
+      passkey: normalizePasskeyRecord((finishRaw.passkey as Record<string, unknown>) ?? {}),
+      passkey_count: Number(finishRaw.passkey_count ?? 1),
+    };
+  },
+
+  async listPasskeys(): Promise<PasskeyRecord[]> {
+    if (IS_DEMO_MODE) return [];
+    const raw = await fetchJson<unknown>('/api/auth/passkeys');
+    return asArray<Record<string, unknown>>(raw, 'passkeys', 'items').map(normalizePasskeyRecord);
+  },
+
+  async deletePasskey(id: number): Promise<{ deleted_id: number; passkey_count: number }> {
+    if (IS_DEMO_MODE) return { deleted_id: id, passkey_count: 0 };
+    const raw = await fetchJson<Record<string, unknown>>(`/api/auth/passkeys/${encodeURIComponent(String(id))}`, {
+      method: 'DELETE',
+    });
+    return {
+      deleted_id: Number(raw.deleted_id ?? id),
+      passkey_count: Number(raw.passkey_count ?? 0),
+    };
+  },
+
+  async listDevices(): Promise<DevicesResponse> {
+    if (IS_DEMO_MODE) {
+      const nowIso = new Date().toISOString();
+      return {
+        head_seq: 142,
+        total_files: 48,
+        devices: [
+          {
+            device_id: 'vps-hub',
+            device_name: 'VPS Hub',
+            platform: 'linux',
+            role: 'hub',
+            tailnet_ip: '100.80.220.71',
+            last_sync_seq: 142,
+            head_seq: 142,
+            synced_files: 48,
+            total_files: 48,
+            progress_pct: 100,
+            state: 'synced',
+            pending_ops: 0,
+            app_version: '0.2.0',
+            is_tailscale_online: true,
+            is_ws_connected: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+          {
+            device_id: 'macbook-pro',
+            device_name: 'MacBook Pro',
+            platform: 'macos',
+            role: 'client',
+            tailnet_ip: '100.80.220.12',
+            last_sync_seq: 142,
+            head_seq: 142,
+            synced_files: 48,
+            total_files: 48,
+            progress_pct: 100,
+            state: 'synced',
+            pending_ops: 0,
+            app_version: '0.2.0',
+            is_tailscale_online: true,
+            is_ws_connected: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+          {
+            device_id: 'windows-rtx',
+            device_name: 'Windows RTX 4070',
+            platform: 'windows',
+            role: 'client',
+            tailnet_ip: '100.80.220.34',
+            last_sync_seq: 142,
+            head_seq: 142,
+            synced_files: 48,
+            total_files: 48,
+            progress_pct: 100,
+            state: 'synced',
+            pending_ops: 0,
+            app_version: '0.2.0',
+            is_tailscale_online: true,
+            is_ws_connected: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+          {
+            device_id: 'android-s24',
+            device_name: 'Android S24',
+            platform: 'android',
+            role: 'client',
+            tailnet_ip: '100.80.220.49',
+            last_sync_seq: 114,
+            head_seq: 142,
+            synced_files: 38,
+            total_files: 48,
+            progress_pct: 80,
+            state: 'syncing',
+            pending_ops: 10,
+            app_version: '0.2.0',
+            is_tailscale_online: true,
+            is_ws_connected: true,
+            last_seen_at: nowIso,
+            updated_at: nowIso,
+          },
+        ],
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/devices');
+    const devices = asArray<Record<string, unknown>>(raw, 'devices', 'items').map(normalizeDeviceSyncStatus);
+    return {
+      head_seq: Number(raw.head_seq ?? 0),
+      total_files: Number(raw.total_files ?? 0),
+      devices,
     };
   },
 
@@ -782,6 +1085,7 @@ export const brainApi = {
         'KnowledgeTreeMutated',
         'AgentProposalSubmitted',
         'AgentProposalApproved',
+        'device_sync_updated',
       ];
       for (const t of namedTypes) {
         next.addEventListener(t, (e) => handleMsg(e as MessageEvent, t));

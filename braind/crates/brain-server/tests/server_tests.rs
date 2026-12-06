@@ -2,7 +2,6 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -10,7 +9,11 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 use brain_core::{AgentConfig, BrainConfig, sync_store::sha256_hex};
-use brain_server::{build_public_router, build_tailnet_router, init_runtime_state};
+use brain_server::{
+    auth::hash_password,
+    background::{parse_tailscale_status_json, sync_tailscale_peers_into_db},
+    build_public_router, build_tailnet_router, init_runtime_state,
+};
 
 struct TestHarness {
     _tmp: TempDir,
@@ -64,11 +67,16 @@ async fn spawn_harness() -> TestHarness {
     )
     .unwrap();
 
+    let password_hash = hash_password("correct-horse-battery-staple").expect("argon2 hash");
+
     let cfg = BrainConfig {
         vault_dir: vault_dir.clone(),
         db_path,
         owner_email: Some("owner@example.com".to_string()),
+        owner_password_hash: Some(password_hash),
         owner_dev_token: Some("test-owner-secret".to_string()),
+        webauthn_rp_id: Some("notes.adityahimaone.space".to_string()),
+        webauthn_rp_origin: Some("https://notes.adityahimaone.space".to_string()),
         session_secret: "test-hmac-secret-0123456789abcdef".to_string(),
         public_origin: "http://127.0.0.1".to_string(),
         git_debounce_secs: 60,
@@ -133,26 +141,48 @@ async fn spawn_harness() -> TestHarness {
 }
 
 #[tokio::test]
-async fn zero_leak_404_ssr_and_cache_control() {
+async fn full_vault_lock_gate_ssr_and_cache_control() {
     let h = spawn_harness().await;
     let client = reqwest::Client::new();
 
-    // 1. Unauthenticated private note API & SSR MUST return 404 (never 403)
-    let r = client
-        .get(format!("{}/api/notes/private-architecture", h.public_url))
+    // 1. Unauthenticated /api/health returns only { status, version, locked: true } (zero note counts)
+    let health: Value = client
+        .get(format!("{}/api/health", h.public_url))
         .send()
         .await
-        .unwrap();
-    assert_eq!(r.status(), 404);
-
-    let r = client
-        .get(format!("{}/n/private-architecture", h.public_url))
-        .send()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["locked"], true);
+    assert!(health.get("sync_seq").is_none());
+    assert!(health.get("triage_count").is_none());
 
-    // 2. Unauthenticated studio routes MUST return 404 (never 403)
+    // 2. Unauthenticated ALL data endpoints MUST return 401 {"error":"authentication_required"}
+    for path in [
+        "/api/notes",
+        "/api/notes/public-guide",
+        "/api/notes/private-architecture",
+        "/api/tree",
+        "/api/graph",
+        "/api/canvases",
+        "/api/canvases/knowledge-tree",
+        "/api/search?q=public",
+        "/api/events",
+        "/api/devices",
+    ] {
+        let r = client
+            .get(format!("{}{path}", h.public_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "expected 401 for unauth {path}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"], "authentication_required", "bad body for {path}");
+    }
+
+    // 3. Unauthenticated studio routes MUST still return 404 (never 403)
     for path in [
         "/api/studio/triage",
         "/api/studio/proposals",
@@ -168,46 +198,20 @@ async fn zero_leak_404_ssr_and_cache_control() {
         assert_eq!(r.status(), 404, "expected 404 for unauth {path}");
     }
 
-    // 3. Public /api/notes, /api/search, /api/tree, /api/graph NEVER leak private or vault-only
-    let notes_json: Value = client
-        .get(format!("{}/api/notes", h.public_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let notes_str = notes_json.to_string();
-    assert!(notes_str.contains("public-guide"));
-    assert!(!notes_str.contains("private-architecture"));
-    assert!(!notes_str.contains("API Keys"));
-    assert!(!notes_str.contains("Bank Account"));
-
-    let search_json: Value = client
-        .get(format!("{}/api/search?q=secret", h.public_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(search_json["hits"].as_array().unwrap().len(), 0);
-
-    // 4. Rust HTML/OG injection on /n/public-guide scrubs private wikilink to plain text
-    let ssr_html = client
-        .get(format!("{}/n/public-guide", h.public_url))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(ssr_html.contains("<title>Public Guide — Living Brain</title>"));
-    assert!(ssr_html.contains(r#"property="og:title" content="Public Guide""#));
-    assert!(ssr_html.contains(r#"<article id="ssr-note""#));
-    assert!(ssr_html.contains(r#"<span class="wikilink-scrubbed">"#));
-    assert!(!ssr_html.contains(r#"href="/n/private-architecture""#));
-    assert!(ssr_html.contains(r#"href="/n/public-second""#));
+    // 4. Unauthenticated GET /n/:slug MUST serve bare index.html with ZERO note title, OG tags, or <article id="ssr-note">
+    for slug in ["public-guide", "private-architecture"] {
+        let ssr_res = client
+            .get(format!("{}/n/{slug}", h.public_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssr_res.status(), 200);
+        let ssr_html = ssr_res.text().await.unwrap();
+        assert!(!ssr_html.contains("Public Guide"));
+        assert!(!ssr_html.contains("Private Architecture"));
+        assert!(!ssr_html.contains(r#"property="og:title""#));
+        assert!(!ssr_html.contains(r#"<article id="ssr-note""#));
+    }
 
     // 5. Dev-token login issues signed HttpOnly; Secure; SameSite=Lax cookie & private, no-store
     let login_res = client
@@ -230,7 +234,7 @@ async fn zero_leak_404_ssr_and_cache_control() {
     assert!(set_cookie.contains("SameSite=Lax"));
     let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
-    // 6. Authenticated requests access private notes + studio and ALWAYS carry Cache-Control: private, no-store + Vary: Cookie
+    // 6. Authenticated requests access notes, SSR /n/:slug, and studio with Cache-Control: private, no-store + Vary: Cookie
     let priv_res = client
         .get(format!("{}/api/notes/private-architecture", h.public_url))
         .header("Cookie", &cookie_pair)
@@ -250,6 +254,28 @@ async fn zero_leak_404_ssr_and_cache_control() {
     let priv_body: Value = priv_res.json().await.unwrap();
     assert_eq!(priv_body["slug"], "private-architecture");
 
+    // Authenticated SSR /n/public-guide injects title, OG tags, and <article id="ssr-note">
+    let authed_ssr = client
+        .get(format!("{}/n/public-guide", h.public_url))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed_ssr.status(), 200);
+    assert!(
+        authed_ssr
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("private, no-store")
+    );
+    let authed_html = authed_ssr.text().await.unwrap();
+    assert!(authed_html.contains("<title>Public Guide — Living Brain</title>"));
+    assert!(authed_html.contains(r#"property="og:title" content="Public Guide""#));
+    assert!(authed_html.contains(r#"<article id="ssr-note""#));
+
     let studio_res = client
         .get(format!("{}/api/studio/activity", h.public_url))
         .header("Cookie", &cookie_pair)
@@ -267,7 +293,7 @@ async fn zero_leak_404_ssr_and_cache_control() {
             .contains("private, no-store")
     );
 
-    // 7. Logout revokes session -> studio immediately returns 404 again
+    // 7. Logout revokes session -> studio returns 404 and data endpoints return 401 again
     let logout_res = client
         .post(format!("{}/api/auth/logout", h.public_url))
         .header("Cookie", &cookie_pair)
@@ -276,13 +302,21 @@ async fn zero_leak_404_ssr_and_cache_control() {
         .unwrap();
     assert_eq!(logout_res.status(), 200);
 
-    let after_logout = client
+    let after_logout_studio = client
         .get(format!("{}/api/studio/triage", h.public_url))
         .header("Cookie", &cookie_pair)
         .send()
         .await
         .unwrap();
-    assert_eq!(after_logout.status(), 404);
+    assert_eq!(after_logout_studio.status(), 404);
+
+    let after_logout_notes = client
+        .get(format!("{}/api/notes", h.public_url))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout_notes.status(), 401);
 }
 
 #[tokio::test]
@@ -657,12 +691,175 @@ async fn mcp_tools_scoped_writes_staged_proposals_and_audit() {
 }
 
 #[tokio::test]
-async fn passkey_register_and_login_flow() {
+async fn argon2_password_login_rate_limit_and_webauthn_challenges() {
     let h = spawn_harness().await;
     let client = reqwest::Client::new();
 
-    // Sign in as owner first via dev-login to register a passkey
+    // 1. /api/auth/me when unauthenticated leaks no email and reports password_enabled & passkey_count
+    let me_anon: Value = client
+        .get(format!("{}/api/auth/me", h.public_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me_anon["authenticated"], false);
+    assert_eq!(me_anon["is_owner"], false);
+    assert_eq!(me_anon["has_passkeys"], false);
+    assert_eq!(me_anon["passkey_count"], 0);
+    assert_eq!(me_anon["password_enabled"], true);
+    assert!(me_anon.get("email").is_none());
+
+    // 2. Passkey login start with 0 registered passkeys returns 400 no_passkeys_registered
+    let pk_none = client
+        .post(format!("{}/api/auth/passkey/login/start", h.public_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pk_none.status(), 400);
+    let pk_none_body: Value = pk_none.json().await.unwrap();
+    assert_eq!(pk_none_body["error"], "no_passkeys_registered");
+
+    // 3. Unauthenticated passkey register start returns 401
+    let unauth_reg = client
+        .post(format!("{}/api/auth/passkey/register/start", h.public_url))
+        .json(&json!({ "label": "Unauthorized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_reg.status(), 401);
+
+    // 4. Wrong password returns 401 invalid_password
+    let wrong = client
+        .post(format!("{}/api/auth/login", h.public_url))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .json(&json!({ "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let wrong_body: Value = wrong.json().await.unwrap();
+    assert_eq!(wrong_body["error"], "invalid_password");
+
+    // 5. Correct Argon2id password succeeds and sets signed HttpOnly; Secure; SameSite=Lax cookie
     let login = client
+        .post(format!("{}/api/auth/login", h.public_url))
+        .header("X-Forwarded-For", "198.51.100.11")
+        .json(&json!({ "password": "correct-horse-battery-staple" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    assert!(
+        login
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("private, no-store")
+    );
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_body: Value = login.json().await.unwrap();
+    assert_eq!(login_body["authenticated"], true);
+    assert_eq!(login_body["email"], "owner@example.com");
+    assert_eq!(login_body["auth_method"], "password");
+    assert_eq!(login_body["has_passkeys"], false);
+    assert_eq!(login_body["passkey_count"], 0);
+
+    // 6. Authenticated WebAuthn passkey register/start returns real FIDO2 challenge bound to rp_id
+    let reg_start_res = client
+        .post(format!("{}/api/auth/passkey/register/start", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "label": "MacBook Pro Touch ID" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_start_res.status(), 200);
+    let reg_start: Value = reg_start_res.json().await.unwrap();
+    let challenge_id = reg_start["challenge_id"].as_str().unwrap();
+    assert!(!challenge_id.is_empty());
+    assert_eq!(reg_start["publicKey"]["rp"]["id"], "notes.adityahimaone.space");
+    assert_eq!(reg_start["publicKey"]["user"]["name"], "owner@example.com");
+    assert!(reg_start["publicKey"]["challenge"].as_str().unwrap().len() >= 32);
+    assert!(!reg_start["publicKey"]["pubKeyCredParams"].as_array().unwrap().is_empty());
+
+    // 7. Forged/invalid attestation is cryptographically rejected by webauthn-rs
+    let forged = client
+        .post(format!("{}/api/auth/passkey/register/finish", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({
+            "challenge_id": challenge_id,
+            "label": "Forged Key",
+            "credential": {
+                "id": "fake-id",
+                "rawId": "ZmFrZS1pZA",
+                "type": "public-key",
+                "response": {
+                    "attestationObject": "o2NmbXRkbm9uZQ",
+                    "clientDataJSON": "e30"
+                },
+                "extensions": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 400);
+
+    // 8. GET /api/auth/passkeys returns empty list cleanly
+    let list_pk: Value = client
+        .get(format!("{}/api/auth/passkeys", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_pk["passkeys"].as_array().unwrap().len(), 0);
+
+    // 9. Per-IP login rate limit triggers 429 on 11th attempt within 60s
+    for _ in 0..10 {
+        let r = client
+            .post(format!("{}/api/auth/login", h.public_url))
+            .header("X-Forwarded-For", "203.0.113.77")
+            .json(&json!({ "password": "bad" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+    let throttled = client
+        .post(format!("{}/api/auth/login", h.public_url))
+        .header("X-Forwarded-For", "203.0.113.77")
+        .json(&json!({ "password": "bad" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    let throttled_body: Value = throttled.json().await.unwrap();
+    assert_eq!(throttled_body["error"], "rate_limited");
+}
+
+#[tokio::test]
+async fn per_device_sync_telemetry_and_tailscale_discovery() {
+    let h = spawn_harness().await;
+    let http = reqwest::Client::new();
+
+    // Authenticate owner on public plane
+    let login = http
         .post(format!("{}/api/auth/dev-login", h.public_url))
         .json(&json!({ "token": "test-owner-secret" }))
         .send()
@@ -679,87 +876,175 @@ async fn passkey_register_and_login_flow() {
         .unwrap()
         .to_string();
 
-    let reg_start: Value = client
-        .post(format!("{}/api/auth/passkey/register/start", h.public_url))
-        .header("Cookie", &cookie)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let reg_challenge = reg_start["publicKey"]["challenge"].as_str().unwrap();
-    let client_data = URL_SAFE_NO_PAD.encode(
-        json!({ "type": "webauthn.create", "challenge": reg_challenge }).to_string(),
+    // Subscribe to internal SSE channel to verify device_sync_updated broadcasts
+    let mut sse_rx = h.state.events_tx.subscribe();
+
+    // Connect Android device over WS and emit partial catch-up status (80%)
+    let ws_url = format!(
+        "{}/sync/ws?device=aditya-s24&device_id=dev-android-s24&platform=android&since=0&token=companion-token-789",
+        h.tailnet_ws_url
     );
+    let (mut ws_android, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = ws_android.next().await; // initial status alert
 
-    let reg_finish = client
-        .post(format!("{}/api/auth/passkey/register/finish", h.public_url))
+    ws_android
+        .send(WsMsg::Text(
+            json!({
+                "type": "status",
+                "device_id": "dev-android-s24",
+                "device_name": "aditya-s24",
+                "platform": "android",
+                "last_sync_seq": 0,
+                "synced_files": 80,
+                "total_files": 100,
+                "pending_ops": 4,
+                "state": "syncing",
+                "app_version": "0.2.0"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Wait for SSE device_sync_updated event reflecting 80% progress
+    let mut saw_80 = false;
+    for _ in 0..10 {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(2), sse_rx.recv()).await
+            && ev.event_type == "device_sync_updated"
+            && ev.payload["device"]["progress_pct"] == 80
+        {
+            saw_80 = true;
+            break;
+        }
+    }
+    assert!(saw_80, "expected SSE device_sync_updated with progress_pct=80");
+
+    // Merge Tailscale status JSON (Self VPS Hub + Mac + Windows + Android peer)
+    let ts_json = json!({
+        "Self": {
+            "HostName": "vm-0-16-ubuntu",
+            "OS": "linux",
+            "TailscaleIPs": ["100.80.220.71"],
+            "Online": true
+        },
+        "Peer": {
+            "nodekey:mac": {
+                "HostName": "adityas-macbook-pro",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.80.220.10"],
+                "Online": true,
+                "LastSeen": "2026-12-06T14:00:00Z"
+            },
+            "nodekey:win": {
+                "HostName": "aditya-rtx-4070-super",
+                "OS": "windows",
+                "TailscaleIPs": ["100.80.220.20"],
+                "Online": true,
+                "LastSeen": "2026-12-06T14:00:00Z"
+            },
+            "nodekey:s24": {
+                "HostName": "aditya-s24",
+                "OS": "android",
+                "TailscaleIPs": ["100.80.220.30"],
+                "Online": true,
+                "LastSeen": "2026-12-06T14:00:00Z"
+            }
+        }
+    })
+    .to_string();
+
+    let peers = parse_tailscale_status_json(&ts_json).expect("parse tailscale json");
+    assert_eq!(peers.len(), 4);
+    sync_tailscale_peers_into_db(&h.state, &peers);
+
+    // Check GET /api/devices (owner-authenticated) AND GET /api/plugin/devices (Bearer-authenticated)
+    let web_devices: Value = http
+        .get(format!("{}/api/devices", h.public_url))
         .header("Cookie", &cookie)
-        .json(&json!({
-            "id": "cred-touchid-01",
-            "label": "MacBook Touch ID",
-            "response": {
-                "clientDataJSON": client_data,
-                "attestationObject": "o2NmbXRkbm9uZQ"
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reg_finish.status(), 200);
-
-    // Now start unauthenticated passkey login
-    let auth_start: Value = client
-        .post(format!("{}/api/auth/passkey/start", h.public_url))
-        .json(&json!({}))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let auth_challenge = auth_start["publicKey"]["challenge"].as_str().unwrap();
-    let auth_client_data = URL_SAFE_NO_PAD.encode(
-        json!({ "type": "webauthn.get", "challenge": auth_challenge }).to_string(),
-    );
-
-    let auth_finish = client
-        .post(format!("{}/api/auth/passkey/finish", h.public_url))
-        .json(&json!({
-            "id": "cred-touchid-01",
-            "response": {
-                "clientDataJSON": auth_client_data,
-                "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAA",
-                "signature": "MEUCIQDummySig"
-            }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(auth_finish.status(), 200);
-    let pk_cookie = auth_finish
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    let me: Value = client
-        .get(format!("{}/api/auth/me", h.public_url))
-        .header("Cookie", &pk_cookie)
+    let plugin_devices: Value = http
+        .get(format!("{}/api/plugin/devices", h.tailnet_url))
+        .bearer_auth("companion-token-789")
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(me["authenticated"], true);
-    assert_eq!(me["is_owner"], true);
-    assert_eq!(me["auth_method"], "passkey");
+
+    assert_eq!(web_devices["total_files"], 3);
+    assert_eq!(plugin_devices["total_files"], 3);
+    let list = web_devices["devices"].as_array().unwrap();
+    assert_eq!(list.len(), 4);
+
+    // Hub is always first, role="hub", state="synced", progress_pct=100
+    assert_eq!(list[0]["device_id"], "vps-hub");
+    assert_eq!(list[0]["role"], "hub");
+    assert_eq!(list[0]["progress_pct"], 100);
+    assert_eq!(list[0]["state"], "synced");
+
+    // Android S24 preserved its live 80% syncing progress AND picked up tailnet_ip from Tailscale merge!
+    let s24 = list
+        .iter()
+        .find(|d| d["device_name"] == "aditya-s24")
+        .expect("aditya-s24 present");
+    assert_eq!(s24["platform"], "android");
+    assert_eq!(s24["progress_pct"], 80);
+    assert_eq!(s24["state"], "syncing");
+    assert_eq!(s24["tailnet_ip"], "100.80.220.30");
+    assert_eq!(s24["is_ws_connected"], true);
+
+    // Mac OS normalized to "macos"
+    let mac = list
+        .iter()
+        .find(|d| d["device_name"] == "adityas-macbook-pro")
+        .expect("mac present");
+    assert_eq!(mac["platform"], "macos");
+    assert_eq!(mac["is_tailscale_online"], true);
+
+    // Android completes catch-up -> 100% synced
+    ws_android
+        .send(WsMsg::Text(
+            json!({
+                "type": "status",
+                "device_id": "dev-android-s24",
+                "device_name": "aditya-s24",
+                "platform": "android",
+                "last_sync_seq": 0,
+                "synced_files": 100,
+                "total_files": 100,
+                "pending_ops": 0,
+                "state": "synced",
+                "app_version": "0.2.0"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after: Value = http
+        .get(format!("{}/api/devices", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s24_done = after["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_name"] == "aditya-s24")
+        .unwrap();
+    assert_eq!(s24_done["progress_pct"], 100);
+    assert_eq!(s24_done["state"], "synced");
 }

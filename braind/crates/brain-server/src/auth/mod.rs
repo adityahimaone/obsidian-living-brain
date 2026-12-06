@@ -1,6 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
 use axum::{
     Json,
     extract::{Path, Query, Request, State},
@@ -11,12 +16,13 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use brain_core::{AgentConfig, config::constant_time_eq};
 
-use crate::state::{AppState, PasskeyChallengeKind, PendingPasskeyChallenge};
+use crate::state::{AppState, PendingPasskeyAuthentication, PendingPasskeyRegistration};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -24,6 +30,7 @@ pub const SESSION_COOKIE_NAME: &str = "brain_session";
 const SESSION_TTL_HOURS: i64 = 24 * 7;
 const SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7;
 const CHALLENGE_TTL_SECS: u64 = 300;
+const LOGIN_MAX_ATTEMPTS_PER_MIN: usize = 10;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionContext {
@@ -216,13 +223,81 @@ pub fn authenticate_raw_token(
     ))
 }
 
-/// Constant zero-leak `404 Not Found` response identical for nonexistent resources & unauthenticated private/studio routes.
+/// Constant zero-leak `404 Not Found` response identical for nonexistent resources & unauthenticated studio routes.
 pub fn zero_leak_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({"error": "Not found"})),
     )
         .into_response()
+}
+
+/// Strict Full Vault Lock Gate `401 Unauthorized` response for unauthenticated data/content endpoints (ADR-0013).
+pub fn auth_required_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"error": "authentication_required"})),
+    )
+        .into_response()
+}
+
+/// Hash a plaintext password using Argon2id with a CSPRNG salt, returning a PHC string (`$argon2id$...`).
+pub fn hash_password(password: &str) -> Result<String, String> {
+    Argon2::default()
+        .hash_password(password.as_bytes())
+        .map(|h| h.to_string())
+        .map_err(|e| format!("failed to hash password: {e}"))
+}
+
+/// Verify a plaintext password against a stored Argon2id PHC hash string.
+pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc_hash.trim()) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    "direct".to_string()
+}
+
+fn owner_user_uuid(email: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"living-brain-owner:");
+    hasher.update(email.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    Uuid::from_bytes(bytes)
 }
 
 // --- Public Plane Auth Handlers ---
@@ -235,17 +310,92 @@ pub struct AuthMeResponse {
     pub email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    pub has_passkeys: bool,
+    pub passkey_count: usize,
+    pub password_enabled: bool,
+}
+
+fn build_auth_me(state: &AppState, session: &SessionContext) -> AuthMeResponse {
+    let passkey_count = state.db.count_webauthn_credentials().unwrap_or(0);
+    AuthMeResponse {
+        authenticated: session.is_owner,
+        is_owner: session.is_owner,
+        email: if session.is_owner {
+            session.email.clone()
+        } else {
+            None
+        },
+        auth_method: if session.is_owner {
+            session.auth_method.clone()
+        } else {
+            None
+        },
+        has_passkeys: passkey_count > 0,
+        passkey_count,
+        password_enabled: state.config.has_password_auth(),
+    }
 }
 
 pub async fn get_auth_me(
+    State(state): State<Arc<AppState>>,
     axum::Extension(session): axum::Extension<SessionContext>,
 ) -> impl IntoResponse {
-    Json(AuthMeResponse {
-        authenticated: session.is_owner,
-        is_owner: session.is_owner,
-        email: session.email,
-        auth_method: session.auth_method,
-    })
+    Json(build_auth_me(&state, &session))
+}
+
+#[derive(Deserialize)]
+pub struct PasswordLoginRequest {
+    pub password: String,
+}
+
+pub async fn post_password_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<PasswordLoginRequest>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers);
+    if let Err(retry_after_secs) =
+        state.check_login_rate_limit(&client_ip, LOGIN_MAX_ATTEMPTS_PER_MIN)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "rate_limited",
+                "retry_after_secs": retry_after_secs
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(expected_hash) = state
+        .config
+        .owner_password_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "password_auth_not_configured"})),
+        )
+            .into_response();
+    };
+
+    let candidate = payload.password;
+    let verified = tokio::task::spawn_blocking(move || verify_password(&candidate, &expected_hash))
+        .await
+        .unwrap_or(false);
+
+    if !verified {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid_password"})),
+        )
+            .into_response();
+    }
+
+    issue_owner_session_response(&state, "password")
 }
 
 #[derive(Deserialize)]
@@ -281,43 +431,34 @@ pub async fn post_logout(
     resp
 }
 
-// --- WebAuthn / Passkey Registration & Login ---
+// --- Real Cryptographic WebAuthn Passkeys (`webauthn-rs`) ---
 
-fn generate_challenge_b64() -> String {
-    let mut bytes = [0u8; 32];
-    let u1 = Uuid::new_v4();
-    let u2 = Uuid::new_v4();
-    bytes[..16].copy_from_slice(u1.as_bytes());
-    bytes[16..].copy_from_slice(u2.as_bytes());
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn rp_id_from_origin(origin: &str) -> String {
-    let stripped = origin
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| origin.trim().strip_prefix("http://"))
-        .unwrap_or(origin.trim());
-    let host_port = stripped.split('/').next().unwrap_or("localhost");
-    host_port
-        .split(':')
-        .next()
-        .filter(|h| !h.is_empty())
-        .unwrap_or("localhost")
-        .to_string()
-}
-
-fn prune_expired_challenges(
-    map: &mut std::collections::HashMap<String, PendingPasskeyChallenge>,
-) {
+fn prune_expired_registrations(map: &mut HashMap<String, PendingPasskeyRegistration>) {
     let now = Instant::now();
     map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(CHALLENGE_TTL_SECS));
 }
 
+fn prune_expired_authentications(map: &mut HashMap<String, PendingPasskeyAuthentication>) {
+    let now = Instant::now();
+    map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(CHALLENGE_TTL_SECS));
+}
+
+fn load_stored_passkeys(state: &AppState) -> Vec<(brain_core::db::WebAuthnCredentialRecord, Passkey)> {
+    state
+        .db
+        .list_webauthn_credentials(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rec| {
+            serde_json::from_str::<Passkey>(&rec.passkey_json)
+                .ok()
+                .map(|pk| (rec, pk))
+        })
+        .collect()
+}
+
 #[derive(Deserialize, Default)]
-pub struct PasskeyStartRequest {
-    #[serde(default)]
-    pub mode: Option<String>,
+pub struct PasskeyRegisterStartRequest {
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -325,77 +466,94 @@ pub struct PasskeyStartRequest {
 pub async fn post_passkey_register_start(
     State(state): State<Arc<AppState>>,
     axum::Extension(session): axum::Extension<SessionContext>,
+    body: Option<Json<PasskeyRegisterStartRequest>>,
 ) -> Response {
     if !session.is_owner {
-        return zero_leak_not_found();
+        return auth_required_response();
     }
-    let challenge = generate_challenge_b64();
+
+    let label = body
+        .and_then(|Json(b)| b.label)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let email = state
         .config
         .owner_email
         .clone()
         .unwrap_or_else(|| "owner@brain.local".to_string());
-    let rp_id = rp_id_from_origin(&state.config.public_origin);
+    let user_id = owner_user_uuid(&email);
 
+    let existing = load_stored_passkeys(&state);
+    let exclude_credentials = if existing.is_empty() {
+        None
+    } else {
+        Some(existing.iter().map(|(_, pk)| pk.cred_id().clone()).collect())
+    };
+
+    let (ccr, reg_state) = match state.webauthn.start_passkey_registration(
+        user_id,
+        &email,
+        "Living Brain Owner",
+        exclude_credentials,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("webauthn registration start failed: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    let ccr_json = match serde_json::to_value(&ccr) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let challenge_id = Uuid::new_v4().to_string();
     {
         let mut guard = state
-            .passkey_challenges
+            .passkey_registrations
             .lock()
-            .expect("passkey challenges lock poisoned");
-        prune_expired_challenges(&mut guard);
+            .expect("passkey registrations lock poisoned");
+        prune_expired_registrations(&mut guard);
         guard.insert(
-            challenge.clone(),
-            PendingPasskeyChallenge {
-                challenge_b64: challenge.clone(),
-                kind: PasskeyChallengeKind::Registration,
+            challenge_id.clone(),
+            PendingPasskeyRegistration {
+                state: reg_state,
+                label,
                 created_at: Instant::now(),
             },
         );
     }
 
-    let user_id_b64 = URL_SAFE_NO_PAD.encode(email.as_bytes());
+    let public_key = ccr_json
+        .get("publicKey")
+        .cloned()
+        .unwrap_or(ccr_json);
+
     Json(serde_json::json!({
-        "publicKey": {
-            "challenge": challenge,
-            "rp": { "name": "Living Brain", "id": rp_id },
-            "user": {
-                "id": user_id_b64,
-                "name": email,
-                "displayName": "Living Brain Owner"
-            },
-            "pubKeyCredParams": [
-                { "type": "public-key", "alg": -7 },
-                { "type": "public-key", "alg": -257 }
-            ],
-            "authenticatorSelection": {
-                "residentKey": "preferred",
-                "userVerification": "preferred"
-            },
-            "timeout": 60000,
-            "attestation": "none"
-        }
+        "challenge_id": challenge_id,
+        "publicKey": public_key,
     }))
     .into_response()
 }
 
 #[derive(Deserialize)]
 pub struct PasskeyRegisterFinishRequest {
-    pub id: String,
+    #[serde(default)]
+    pub challenge_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
-    pub response: PasskeyFinishResponseBody,
-}
-
-#[derive(Deserialize)]
-pub struct PasskeyFinishResponseBody {
-    #[serde(rename = "clientDataJSON")]
-    pub client_data_json: String,
-    #[serde(rename = "authenticatorData", default)]
-    pub authenticator_data: Option<String>,
-    #[serde(rename = "attestationObject", default)]
-    pub attestation_object: Option<String>,
-    #[serde(default)]
-    pub signature: Option<String>,
+    pub credential: RegisterPublicKeyCredential,
 }
 
 pub async fn post_passkey_register_finish(
@@ -404,194 +562,269 @@ pub async fn post_passkey_register_finish(
     Json(payload): Json<PasskeyRegisterFinishRequest>,
 ) -> Response {
     if !session.is_owner {
-        return zero_leak_not_found();
+        return auth_required_response();
     }
-    let Some(challenge) = extract_challenge_from_client_data(&payload.response.client_data_json)
-    else {
+
+    let pending = {
+        let mut guard = state
+            .passkey_registrations
+            .lock()
+            .expect("passkey registrations lock poisoned");
+        prune_expired_registrations(&mut guard);
+        if let Some(ref cid) = payload.challenge_id {
+            guard.remove(cid)
+        } else if guard.len() == 1 {
+            // Convenience fallback when caller omits challenge_id on single active registration
+            let only_key = guard.keys().next().cloned();
+            only_key.and_then(|k| guard.remove(&k))
+        } else {
+            None
+        }
+    };
+
+    let Some(pending) = pending else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid clientDataJSON"})),
+            Json(serde_json::json!({"error": "unknown or expired registration challenge"})),
         )
             .into_response();
     };
 
-    let valid_challenge = {
-        let mut guard = state
-            .passkey_challenges
-            .lock()
-            .expect("passkey challenges lock poisoned");
-        prune_expired_challenges(&mut guard);
-        guard
-            .remove(&challenge)
-            .map(|c| c.kind == PasskeyChallengeKind::Registration)
-            .unwrap_or(false)
+    let passkey = match state
+        .webauthn
+        .finish_passkey_registration(&payload.credential, &pending.state)
+    {
+        Ok(pk) => pk,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("passkey attestation verification failed: {err}")})),
+            )
+                .into_response();
+        }
     };
-    if !valid_challenge {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unknown or expired registration challenge"})),
-        )
-            .into_response();
-    }
 
     let email = state
         .config
         .owner_email
         .clone()
         .unwrap_or_else(|| "owner@brain.local".to_string());
-    let passkey_json = serde_json::json!({
-        "credential_id": payload.id,
-        "attestation_object": payload.response.attestation_object,
-        "registered_at": chrono::Utc::now().to_rfc3339()
-    })
-    .to_string();
+    let cred_id_bytes: &[u8] = passkey.cred_id().as_ref();
+    let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_bytes);
+    let passkey_json = match serde_json::to_string(&passkey) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
 
-    if let Err(err) = state.db.save_webauthn_credential(
+    let final_label = payload
+        .label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(pending.label);
+
+    let saved = match state.db.save_webauthn_credential(
         &email,
-        &payload.id,
+        &cred_id_b64,
         &passkey_json,
-        payload.label.as_deref(),
+        final_label.as_deref(),
     ) {
+        Ok(rec) => rec,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let passkey_count = state.db.count_webauthn_credentials().unwrap_or(1);
+    Json(serde_json::json!({
+        "ok": true,
+        "passkey": {
+            "id": saved.id,
+            "credential_id": saved.credential_id,
+            "label": saved.label,
+            "created_at": saved.created_at,
+            "last_used_at": saved.last_used_at,
+        },
+        "passkey_count": passkey_count,
+    }))
+    .into_response()
+}
+
+pub async fn post_passkey_login_start(State(state): State<Arc<AppState>>) -> Response {
+    let stored = load_stored_passkeys(&state);
+    if stored.is_empty() {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": err.to_string()})),
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "no_passkeys_registered"})),
         )
             .into_response();
     }
 
-    Json(serde_json::json!({"ok": true, "credential_id": payload.id})).into_response()
-}
+    let passkeys: Vec<Passkey> = stored.into_iter().map(|(_, pk)| pk).collect();
+    let (rcr, auth_state) = match state.webauthn.start_passkey_authentication(&passkeys) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("webauthn login start failed: {err}")})),
+            )
+                .into_response();
+        }
+    };
 
-pub async fn post_passkey_start(
-    State(state): State<Arc<AppState>>,
-    axum::Extension(session): axum::Extension<SessionContext>,
-    body: Option<Json<PasskeyStartRequest>>,
-) -> Response {
-    if let Some(Json(req)) = body
-        && req.mode.as_deref() == Some("register")
-    {
-        return post_passkey_register_start(State(state), axum::Extension(session)).await;
-    }
+    let rcr_json = match serde_json::to_value(&rcr) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
 
-    let challenge = generate_challenge_b64();
-    let rp_id = rp_id_from_origin(&state.config.public_origin);
-    let creds = state.db.list_webauthn_credentials(None).unwrap_or_default();
-    let allow_credentials: Vec<serde_json::Value> = creds
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "type": "public-key",
-                "id": c.credential_id
-            })
-        })
-        .collect();
-
+    let challenge_id = Uuid::new_v4().to_string();
     {
         let mut guard = state
-            .passkey_challenges
+            .passkey_authentications
             .lock()
-            .expect("passkey challenges lock poisoned");
-        prune_expired_challenges(&mut guard);
+            .expect("passkey authentications lock poisoned");
+        prune_expired_authentications(&mut guard);
         guard.insert(
-            challenge.clone(),
-            PendingPasskeyChallenge {
-                challenge_b64: challenge.clone(),
-                kind: PasskeyChallengeKind::Authentication,
+            challenge_id.clone(),
+            PendingPasskeyAuthentication {
+                state: auth_state,
                 created_at: Instant::now(),
             },
         );
     }
 
+    let public_key = rcr_json
+        .get("publicKey")
+        .cloned()
+        .unwrap_or(rcr_json);
+
     Json(serde_json::json!({
-        "publicKey": {
-            "challenge": challenge,
-            "rpId": rp_id,
-            "allowCredentials": allow_credentials,
-            "userVerification": "preferred",
-            "timeout": 60000
-        }
+        "challenge_id": challenge_id,
+        "publicKey": public_key,
     }))
     .into_response()
 }
 
 #[derive(Deserialize)]
-pub struct PasskeyFinishRequest {
-    pub id: String,
-    #[serde(default)]
-    pub response: Option<PasskeyFinishResponseBody>,
+pub struct PasskeyLoginFinishRequest {
+    pub challenge_id: String,
+    pub credential: PublicKeyCredential,
 }
 
-pub async fn post_passkey_finish(
+pub async fn post_passkey_login_finish(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<PasskeyFinishRequest>,
+    Json(payload): Json<PasskeyLoginFinishRequest>,
 ) -> Response {
-    let Some(ref resp) = payload.response else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "missing WebAuthn response payload"})),
-        )
-            .into_response();
-    };
-    let Some(challenge) = extract_challenge_from_client_data(&resp.client_data_json) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid clientDataJSON"})),
-        )
-            .into_response();
+    let pending = {
+        let mut guard = state
+            .passkey_authentications
+            .lock()
+            .expect("passkey authentications lock poisoned");
+        prune_expired_authentications(&mut guard);
+        guard.remove(&payload.challenge_id)
     };
 
-    let valid_challenge = {
-        let mut guard = state
-            .passkey_challenges
-            .lock()
-            .expect("passkey challenges lock poisoned");
-        prune_expired_challenges(&mut guard);
-        guard
-            .remove(&challenge)
-            .map(|c| c.kind == PasskeyChallengeKind::Authentication)
-            .unwrap_or(false)
-    };
-    if !valid_challenge {
+    let Some(pending) = pending else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "unknown or expired passkey challenge"})),
         )
             .into_response();
-    }
+    };
 
-    let creds = state.db.list_webauthn_credentials(None).unwrap_or_default();
-    let matched = creds
-        .iter()
-        .any(|c| constant_time_eq(c.credential_id.as_bytes(), payload.id.as_bytes()));
-    if !matched {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unregistered passkey credential"})),
-        )
-            .into_response();
-    }
-
-    if resp.authenticator_data.as_deref().unwrap_or("").is_empty()
-        || resp.signature.as_deref().unwrap_or("").is_empty()
+    let auth_result = match state
+        .webauthn
+        .finish_passkey_authentication(&payload.credential, &pending.state)
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "missing authenticatorData or signature"})),
-        )
-            .into_response();
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": format!("passkey signature verification failed: {err}")})),
+            )
+                .into_response();
+        }
+    };
+
+    // Update counter & last_used_at in SQLite for the matched credential
+    let stored = load_stored_passkeys(&state);
+    for (rec, mut pk) in stored {
+        if pk.update_credential(&auth_result).is_some()
+            && let Ok(updated_json) = serde_json::to_string(&pk)
+        {
+            let _ = state
+                .db
+                .update_webauthn_credential_usage(&rec.credential_id, &updated_json);
+            break;
+        }
     }
 
     issue_owner_session_response(&state, "passkey")
 }
 
-fn extract_challenge_from_client_data(client_data_b64: &str) -> Option<String> {
-    let bytes = URL_SAFE_NO_PAD
-        .decode(client_data_b64.trim_end_matches('='))
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    json.get("challenge")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+pub async fn get_passkeys(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    let creds = state.db.list_webauthn_credentials(None).unwrap_or_default();
+    let list: Vec<serde_json::Value> = creds
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "credential_id": c.credential_id,
+                "label": c.label,
+                "created_at": c.created_at,
+                "last_used_at": c.last_used_at,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "passkeys": list })).into_response()
+}
+
+pub async fn delete_passkey(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Path(id): Path<i64>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    match state.db.delete_webauthn_credential(id) {
+        Ok(true) => {
+            let passkey_count = state.db.count_webauthn_credentials().unwrap_or(0);
+            Json(serde_json::json!({
+                "ok": true,
+                "deleted_id": id,
+                "passkey_count": passkey_count,
+            }))
+            .into_response()
+        }
+        Ok(false) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 // --- GitHub / Google OAuth Hooks (strictly pinned to config.owner_email) ---
@@ -856,11 +1089,15 @@ fn issue_owner_session_response(state: &AppState, auth_method: &str) -> Response
     }
 
     let signed = sign_session_cookie(&state.config.session_secret, &session_id);
+    let passkey_count = state.db.count_webauthn_credentials().unwrap_or(0);
     let mut resp = Json(AuthMeResponse {
         authenticated: true,
         is_owner: true,
         email: Some(email),
         auth_method: Some(auth_method.to_string()),
+        has_passkeys: passkey_count > 0,
+        passkey_count,
+        password_enabled: state.config.has_password_auth(),
     })
     .into_response();
     resp.headers_mut()

@@ -1,10 +1,11 @@
 use std::fs;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::net::{TcpListener, UnixListener};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
@@ -14,8 +15,9 @@ use brain_core::{
     tree::project_canvases_to_vault,
 };
 use brain_server::{
-    background::spawn_fs_watcher, build_public_router, build_tailnet_router, build_unix_router,
-    init_runtime_state,
+    auth::hash_password,
+    background::{spawn_fs_watcher, spawn_tailscale_discovery},
+    build_public_router, build_tailnet_router, build_unix_router, init_runtime_state,
 };
 
 #[derive(Parser, Debug)]
@@ -49,10 +51,22 @@ enum Commands {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Hash an owner password with Argon2id and print the PHC string cleanly to stdout.
+    HashPassword {
+        /// Password to hash (if omitted, reads from stdin).
+        #[arg(short, long)]
+        password: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if let Commands::HashPassword { password } = cli.command {
+        return cmd_hash_password(password);
+    }
+
     tracing_subscriber::registry()
         .with(
             EnvFilter::try_from_default_env()
@@ -64,12 +78,31 @@ async fn main() -> Result<()> {
     // Ensure rustls CryptoProvider is installed before any TLS listener or client starts
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let cli = Cli::parse();
     match cli.command {
         Commands::Init { config } => cmd_init(config).await,
         Commands::Reindex { config } => cmd_reindex(config).await,
         Commands::Serve { config } => cmd_serve(config).await,
+        Commands::HashPassword { .. } => unreachable!(),
     }
+}
+
+fn cmd_hash_password(password: Option<String>) -> Result<()> {
+    let raw = match password {
+        Some(pw) => pw,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read password from stdin")?;
+            buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+    };
+    if raw.is_empty() {
+        bail!("password must not be empty");
+    }
+    let phc = hash_password(&raw).map_err(anyhow::Error::msg)?;
+    println!("{phc}");
+    Ok(())
 }
 
 async fn cmd_init(config_path: Option<PathBuf>) -> Result<()> {
@@ -169,6 +202,7 @@ async fn cmd_serve(config_path: Option<PathBuf>) -> Result<()> {
 
     // Keep FS watcher alive for the lifetime of the process
     let _watcher = spawn_fs_watcher(Arc::clone(&state));
+    spawn_tailscale_discovery(Arc::clone(&state));
 
     let public_router = build_public_router(Arc::clone(&state));
     let tailnet_router = build_tailnet_router(Arc::clone(&state));

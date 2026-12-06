@@ -1,14 +1,16 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+use url::Url;
+use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, Webauthn, WebauthnBuilder};
 
 use brain_core::{
-    Actor, BrainConfig, BrainDb, BrainResult, DomainEvent, GitHistorian, JevClient, SecurityZone,
-    SyncStore, TaxonomyManifest, db::AccessScope, db::NoteRecord,
+    Actor, BrainConfig, BrainDb, BrainResult, DeviceSyncStatus, DomainEvent, GitHistorian,
+    JevClient, SecurityZone, SyncStore, TaxonomyManifest, db::AccessScope, db::NoteRecord,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,17 +54,15 @@ pub enum WsBroadcastFrame {
     },
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingPasskeyChallenge {
-    pub challenge_b64: String,
-    pub kind: PasskeyChallengeKind,
+pub struct PendingPasskeyRegistration {
+    pub state: PasskeyRegistration,
+    pub label: Option<String>,
     pub created_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PasskeyChallengeKind {
-    Registration,
-    Authentication,
+pub struct PendingPasskeyAuthentication {
+    pub state: PasskeyAuthentication,
+    pub created_at: Instant,
 }
 
 pub struct AppState {
@@ -77,9 +77,43 @@ pub struct AppState {
     pub tree_tx: mpsc::UnboundedSender<String>,
     pub events_tx: broadcast::Sender<SseEventEnvelope>,
     pub ws_tx: broadcast::Sender<WsBroadcastFrame>,
-    pub passkey_challenges: Mutex<HashMap<String, PendingPasskeyChallenge>>,
+    pub webauthn: Arc<Webauthn>,
+    pub passkey_registrations: Mutex<HashMap<String, PendingPasskeyRegistration>>,
+    pub passkey_authentications: Mutex<HashMap<String, PendingPasskeyAuthentication>>,
     pub oauth_states: Mutex<HashMap<String, (String, Instant)>>,
     pub agent_rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    pub login_rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    pub connected_ws_devices: Mutex<HashSet<String>>,
+}
+
+fn build_webauthn(config: &BrainConfig) -> Webauthn {
+    let rp_id = config.effective_webauthn_rp_id();
+    let rp_origin_str = config.effective_webauthn_rp_origin();
+
+    if let Ok(rp_origin) = Url::parse(&rp_origin_str)
+        && let Ok(mut builder) = WebauthnBuilder::new(&rp_id, &rp_origin)
+    {
+        builder = builder.rp_name("Living Brain");
+        if rp_id == "localhost" {
+            builder = builder.allow_any_port(true);
+        }
+        if let Ok(wa) = builder.build() {
+            return wa;
+        }
+    }
+
+    tracing::debug!(
+        rp_id = %rp_id,
+        rp_origin = %rp_origin_str,
+        "Falling back to localhost WebAuthn RP config (IP or non-domain origin)"
+    );
+    let fallback_origin = Url::parse("http://localhost:8080").expect("valid fallback URL");
+    WebauthnBuilder::new("localhost", &fallback_origin)
+        .expect("valid localhost WebAuthn builder")
+        .rp_name("Living Brain")
+        .allow_any_port(true)
+        .build()
+        .expect("valid localhost WebAuthn")
 }
 
 impl AppState {
@@ -99,6 +133,7 @@ impl AppState {
             config.jev_dry_run,
         );
         let git = GitHistorian::new(config.vault_dir.clone());
+        let webauthn = Arc::new(build_webauthn(&config));
         let (events_tx, _) = broadcast::channel(256);
         let (ws_tx, _) = broadcast::channel(512);
 
@@ -114,9 +149,13 @@ impl AppState {
             tree_tx,
             events_tx,
             ws_tx,
-            passkey_challenges: Mutex::new(HashMap::new()),
+            webauthn,
+            passkey_registrations: Mutex::new(HashMap::new()),
+            passkey_authentications: Mutex::new(HashMap::new()),
             oauth_states: Mutex::new(HashMap::new()),
             agent_rate_limits: Mutex::new(HashMap::new()),
+            login_rate_limits: Mutex::new(HashMap::new()),
+            connected_ws_devices: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -159,6 +198,64 @@ impl AppState {
         }
         queue.push_back(now);
         true
+    }
+
+    /// Per-IP sliding 60-second login rate limiter (`max_per_min` attempts/min).
+    pub fn check_login_rate_limit(&self, client_ip: &str, max_per_min: usize) -> Result<(), u64> {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut guard = self
+            .login_rate_limits
+            .lock()
+            .expect("login rate limit lock poisoned");
+        let queue = guard.entry(client_ip.to_string()).or_default();
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= max_per_min {
+            let retry_after = queue
+                .front()
+                .map(|oldest| window.saturating_sub(now.duration_since(*oldest)).as_secs().max(1))
+                .unwrap_or(60);
+            return Err(retry_after);
+        }
+        queue.push_back(now);
+        Ok(())
+    }
+
+    pub fn register_ws_device(&self, device_id: &str) {
+        if let Ok(mut guard) = self.connected_ws_devices.lock() {
+            guard.insert(device_id.to_string());
+        }
+    }
+
+    pub fn unregister_ws_device(&self, device_id: &str) {
+        if let Ok(mut guard) = self.connected_ws_devices.lock() {
+            guard.remove(device_id);
+        }
+    }
+
+    pub fn connected_ws_device_ids(&self) -> HashSet<String> {
+        self.connected_ws_devices
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emit_device_sync_updated(&self, device: &DeviceSyncStatus) {
+        let dev_val = serde_json::to_value(device).unwrap_or_else(|_| serde_json::json!({}));
+        let env = SseEventEnvelope {
+            id: uuid::Uuid::now_v7().to_string(),
+            event_type: "device_sync_updated".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            public_safe: false,
+            payload: serde_json::json!({ "device": dev_val }),
+        };
+        let _ = self.events_tx.send(env);
     }
 
     /// Resolve a note by UUIDv7 `id`, URL `slug`, OR vault `rel_path` strictly under `access`.

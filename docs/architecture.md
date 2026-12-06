@@ -1,7 +1,7 @@
 # System Architecture Blueprint — Obsidian Living Brain
 
-> **Status:** Locked via `/grill-with-docs` (ADRs `0001`–`0012`, [glossary.md](glossary.md), [domain-model.md](domain-model.md))
-> **Target Properties:** Fast (<10ms local queries, <20ms Public Garden TTFB via Rust-injected HTML), Reliable (zero silent data loss, Git-backed, auto-forking conflicts), Ultra-Lightweight (**1 single OS process**, **~12–25 MB idle RAM**, zero CouchDB, zero Caddy, zero Node/Bun on VPS), Zero-Leak (`vault-only` airgapped), Living Tree + Graph + Agent Memory + 24/7 Jev Intelligence.
+> **Status:** Locked via `/grill-with-docs` v2 (ADRs `0001`–`0015`, [glossary.md](glossary.md), [domain-model.md](domain-model.md))
+> **Target Properties:** Fast (<10ms local queries, zero-leak dithered Lock Screen), Reliable (zero silent data loss, Git-backed, auto-forking conflicts, live Per-Device Sync Telemetry), Ultra-Lightweight (**1 single OS process**, **~12–25 MB idle RAM**, zero CouchDB, zero Node/Bun on VPS), Zero-Leak (Full Vault Lock Gate + `vault-only` airgap + Argon2id/WebAuthn Passkeys), Living Tree + Graph + Agent Memory + 24/7 Jev Intelligence + Editorial UI Craft.
 
 ---
 
@@ -10,8 +10,8 @@
 ```mermaid
 flowchart TB
     subgraph PublicNet["Public Internet"]
-        VIS["Public Visitors (Read-Only Garden)"]
-        OWNWEB["Owner Browser Anywhere (Passkey / OAuth)"]
+        VIS["Unauthenticated Visitors (Full Vault Lock Screen Only — 401/404 APIs)"]
+        OWNWEB["Owner Browser Anywhere (WebAuthn Passkey + Argon2id Password)"]
         JEVAPI["TypeSafe AI — Jev API (Choice / Score / Noul)"]
         BACKUP["Off-VPS Encrypted Git Remote (Private Repo / Restic)"]
     end
@@ -30,10 +30,11 @@ flowchart TB
 
     subgraph VPS["24/7 Linux VPS — Canonical Hub (LUKS Encrypted Disk, 1 OS Process Total)"]
         subgraph Core["braind — Single-Binary Rust Core (~12-25 MB RAM)"]
-            TLS["Direct rustls TLS 1.3 (:443 Cloudflare Origin Cert) + Embedded brain-web (ViteJS + React via rust-embed)"]
-            SYNC["Native Sync Engine (WSS /sync/ws + /sync/changes?since=seq + notify FS watcher + Auto-Fork)"]
-            GATE["Zone Gatekeeper & Auth (webauthn-rs Passkey/OAuth + Agent ACL)"]
-            INDEX["Hybrid Indexer (pulldown-cmark OFM + SQLite FTS5 + sqlite-vec + Graph + sync_log)"]
+            TLS["Direct rustls TLS 1.3 (:443 Cloudflare Origin Cert) + Embedded brain-web (@ui-sdk + dithercn + rust-embed)"]
+            SYNC["Native Sync Engine (WSS /sync/ws + /sync/changes?since=seq + Status Frames + Auto-Fork)"]
+            TSDISC["Tailscale Peer Discovery (30s tailscale status --json -> sync_devices + SSE)"]
+            GATE["Full Vault Lock Gate & Zone Gatekeeper (Argon2id + webauthn-rs Passkeys + Agent ACL)"]
+            INDEX["Hybrid Indexer (pulldown-cmark OFM + SQLite FTS5 + sqlite-vec + Graph + sync_log + sync_devices)"]
             JEVD["Jev Categorizer Daemon (Batch Worker + Triage Queue)"]
             TREE["Tree & JSON Canvas 1.0 Projector"]
             GIT["Git Historian (On-Demand git CLI, 0 MB Idle RAM)"]
@@ -62,6 +63,7 @@ flowchart TB
     GATE --> INDEX
     INDEX <--> SQLITE
     SYNC <--> SQLITE
+    TSDISC --> SQLITE
     GATE --> JEVD
     JEVD <-->|"Non-vault-only payloads only"| JEVAPI
     JEVD --> VAULT
@@ -436,6 +438,34 @@ CREATE TABLE sync_log (
     created_at      TEXT NOT NULL
 );
 CREATE INDEX idx_sync_log_path ON sync_log(rel_path);
+
+-- 10. Cryptographic WebAuthn Passkeys (ADR-0013 — webauthn-rs)
+CREATE TABLE webauthn_credentials (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    credential_id   TEXT NOT NULL UNIQUE,
+    label           TEXT,                      -- e.g. 'MacBook Pro Touch ID', 'Pixel / S24 Biometric'
+    passkey_json    TEXT NOT NULL,             -- Serialized webauthn_rs::prelude::Passkey
+    created_at      TEXT NOT NULL,
+    last_used_at    TEXT
+);
+
+-- 11. Per-Device Sync Telemetry & Tailscale Peer Registry (ADR-0014)
+CREATE TABLE sync_devices (
+    device_id           TEXT PRIMARY KEY,      -- Stable plugin UUID (or tailscale:<node> / vps-hub)
+    device_name         TEXT NOT NULL,         -- e.g. 'adityas-macbook-pro', 'aditya-s24', 'VPS Hub'
+    platform            TEXT NOT NULL,         -- 'macos' | 'windows' | 'android' | 'ios' | 'linux'
+    tailnet_ip          TEXT,                  -- 100.x.y.z from 30s tailscale status --json discovery
+    last_sync_seq       INTEGER NOT NULL DEFAULT 0,
+    synced_files        INTEGER NOT NULL DEFAULT 0,
+    total_files         INTEGER NOT NULL DEFAULT 0,
+    progress_pct        INTEGER NOT NULL DEFAULT 0,
+    state               TEXT NOT NULL DEFAULT 'offline', -- 'synced' | 'syncing' | 'behind' | 'offline' | 'conflict'
+    pending_ops         INTEGER NOT NULL DEFAULT 0,
+    app_version         TEXT,
+    is_tailscale_online INTEGER NOT NULL DEFAULT 0,
+    last_seen_at        TEXT NOT NULL,
+    updated_at          TEXT NOT NULL
+);
 ```
 
 ---
@@ -470,22 +500,30 @@ Exposed **strictly on the Tailscale interface** (Bearer token per agent) for Ant
 
 ## 7. Living Brain Web Portal (`brain-web`) & Obsidian Companion
 
-### 7.1 Route & Feature Map (`https://brain.yourdomain.com`)
+### 7.1 Route & Full Vault Lock Gate Map (`https://notes.adityahimaone.space` — ADR-0013)
 
-| Route | Public Visitor (`IsOwner=false`) | Authenticated Owner (`IsOwner=true`) |
+| Route / Endpoint | Unauthenticated Visitor (`IsOwner=false`) | Authenticated Owner (`IsOwner=true`) |
 | :--- | :--- | :--- |
-| `/` | Public Garden home + live Knowledge Tree summary + recent public notes | Full Brain Dashboard (Inbox count, Triage badge, Proposals badge, Conflict alerts, recent notes) |
-| `/n/:slug` | Blazing-fast pre-rendered OFM reader + local mini-graph + backlinks (private links scrubbed) | Full reader + 1-click **Edit** (lazy-loads CodeMirror 6) + zone toggle + Jev re-classify button |
-| `/tree` | Interactive D3 Knowledge Tree (Public subgraph only) | Full Multi-Axis Knowledge Tree + maturity heat + filter by agent/human/zone |
-| `/graph` | 60 FPS WebGL Global Graph View (Public subgraph only) | Full Brain WebGL Graph View (color by domain, filter orphans, highlight agent nodes) |
-| `/canvas/:slug` | Interactive JSON Canvas 1.0 pan/zoom viewer (if canvas is `public`) | Interactive viewer for `Knowledge Tree.canvas`, `Skills Knowledge Tree.canvas`, etc. |
-| `/studio/triage` | `404 Not Found` | **Jev Triage Console:** keyboard-driven (`a` approve, `1-3` pick runner-up, `l` lock, `d` dismiss) |
-| `/studio/agents` | `404 Not Found` | **Agent Memory Inspector:** live SSE stream, Staged Proposal diff viewer (Approve/Reject), Git rollback |
-| `/studio/conflicts` | `404 Not Found` | **Conflict Fork Resolver:** side-by-side diff of `_conflicts/*.conflict.md` |
+| `/` (SPA shell) | **Dithered Lock Screen ONLY** (Biometric Passkey + Argon2id Password form + Theme toggle; zero sidebar/notes/counts) | Full Owner Dashboard (dithered hero, Per-Device Sync progress cards, Inbox/Triage/Proposal/Conflict alerts, recent notes) |
+| `/n/:slug` (HTML SSR) | Bare `index.html` with **zero** injected note title, OG tags, or `<article id="ssr-note">` (renders Lock Screen cleanly) | Authenticated OFM reader (`Cache-Control: private, no-store, max-age=0`, `Vary: Cookie`) + 1-click CodeMirror 6 editor + Jev re-classify |
+| `/tree` | Lock Screen (`GET /api/tree` → `401`) | Full Multi-Axis D3 Knowledge Tree with `useViewportZoomGuard` pinch-to-zoom isolation + maturity heat |
+| `/graph` | Lock Screen (`GET /api/graph` → `401`) | 60 FPS WebGL Global Graph View with subtle empty-canvas dither backdrop + `useViewportZoomGuard` |
+| `/canvas/:slug` | Lock Screen (`GET /api/canvases*` → `401`) | Interactive JSON Canvas 1.0 pan/zoom viewer with `useViewportZoomGuard` + crisp zoom toolbar (`-`, `100%`, `+`, `Fit`) |
+| `/api/notes*`, `/api/search`, `/api/events`, `/api/devices`, `/api/assets/*` | `401 Unauthorized` (`{"error":"authentication_required"}`) | Full owner JSON/SSE/asset responses (`Cache-Control: private, no-store, max-age=0`) |
+| `/api/studio/*` (`/studio/triage`, `/studio/agents`, `/studio/conflicts`) | `404 Not Found` (stealth) | **Jev Triage Console**, **Agent Memory Inspector**, and **Conflict Fork Resolver** |
+| `/api/health` | `200 { status, version, locked: true }` (zero private stats) | Full operational health status |
+| `/api/auth/login`, `/api/auth/passkey/login/*` | Rate-limited Argon2id password login (`POST /api/auth/login`) + cryptographic `webauthn-rs` Passkey assertion (`/start`, `/finish`) | Session cookie (`HttpOnly; Secure; SameSite=Lax`); Security & Passkeys panel (`/api/auth/passkeys`, `/register/start`, `/register/finish`) + first-login 1-click Passkey enrollment banner |
 
-### 7.2 Performance & Lightweight Budgets
-- **Public Note Initial JS:** `< 25 KB` gzipped (CodeMirror 6, Mermaid, KaTeX, WebGL Sigma, and D3 Tree are strictly route-split / lazy-loaded on demand).
-- **Cloudflare Edge Safety:** Cloudflare Cache Rule bypasses edge cache whenever the `brain_session` cookie is present; `braind` sends `Cache-Control: private, no-store` on all authenticated responses and `Vary: Cookie` on dual-mode routes.
+### 7.2 Per-Device Sync Telemetry & Tailscale Discovery (ADR-0014)
+- **Dual-Source Engine:** Merges live `brain-companion` WebSocket `{ type: "status" }` catch-up frames (with persistent plugin `device_id` and normalized `platform`) with a 30-second VPS `tailscale status --json` discovery loop (pinning the VPS Hub at `100%` / `synced` and registering online/offline Tailnet peers without overwriting active plugin progress).
+- **Surfaces:** Exposed via `GET /api/devices` (Web, owner-authenticated), `GET /api/plugin/devices` (Obsidian `Brain: View Devices Sync Status` modal, Tailnet Bearer-authenticated), and live SSE `event: device_sync_updated` streaming into the `brain-web` Sidebar compact widget and Owner Dashboard dithered progress cards (`100%`, `80%`, `last_sync_seq / head_seq`, tabular numerals).
+
+### 7.3 UI Primitives, Ordered Dither, Emil Craft & Gesture Isolation (ADR-0015)
+- **Headless Accessible Primitives (`@ui-sdk/react` + `@ui-sdk/core`):** Dialog, Tabs, Popover, Tooltip, Collapsible/Accordion, Button, Input, and Field wrappers under `src/components/ui/` styled exclusively with Warm Paper (`#faf9f6` / `#161614` / `#1d4ed8`) and Obsidian Ink (`#0d0e11` / `#f1efe9` / `#60a5fa`) semantic tokens.
+- **Editorial Ordered Dither (`dithercn.dev` engine):** Theme-reactive Bayer 8x8 WebGL/SVG dither bound to `--dither-ink`, `--dither-paper`, and `--dither-accent` with `IntersectionObserver` offscreen pause and `prefers-reduced-motion` static fallback. Applied sparingly to Lock Screen, Dashboard hero, empty Graph/Canvas backdrops, Device Sync progress bars, and skeletons—never behind reading prose.
+- **Emil Kowalski Interaction Craft:** Standardized `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`, `--ease-in-out`, and `--ease-drawer`; zero `transition: all`; zero `ease-in`; zero `scale(0)` (enters from `scale(0.95); opacity: 0`); `scale(0.97)` on `:active`; zero animation on `Cmd+K` Command Palette; hover transforms gated behind `@media (hover: hover) and (pointer: fine)`.
+- **Trackpad Pinch-to-Zoom Isolation (`useViewportZoomGuard`):** Non-passive `{ passive: false }` `wheel` + Safari `gesturestart`/`gesturechange`/`gestureend` listeners paired with `touch-action: none` and `overscroll-behavior: contain` across `/graph`, `/canvas/:slug`, and `/tree`, guaranteeing trackpad pinch zooms the diagram canvas cleanly while `window.visualViewport.scale` remains `1`.
+- **Bundle & Edge Safety:** Heavy views (CodeMirror 6, Mermaid, KaTeX, WebGL Graph, D3 Tree, Canvas) remain strictly `React.lazy` route-split; Cloudflare Cache Rule bypasses edge cache when the session cookie is present; all authenticated responses carry `Cache-Control: private, no-store, max-age=0` + `Vary: Cookie`.
 
 ---
 
@@ -547,8 +585,8 @@ Exposed **strictly on the Tailscale interface** (Bearer token per agent) for Ant
 2. Enable `braind`'s **Jev Categorizer Daemon** (`Choice` / `Score` / `Noul`) in **dry-run / Triage-only mode** for 48 hours to tune descriptions before enabling `confidence >= 0.85` auto-filing.
 3. Enable the **Auto-Canvas Tree Projector** (`60-Canvases/*.canvas`) and **Streamable HTTP MCP** (`/mcp`) + Unix Socket API; wire up Antigravity, Claude Code, Codex, Cursor, Hermes Agent, and Stockpick bots with scoped tokens.
 
-### Phase 4: Embedded ViteJS/React Portal & Companion Control Plane (Days 7–10)
-1. Build `brain-web` (ViteJS + React + TypeScript), embed `dist/` directly inside `braind` via `rust-embed`, and enable `webauthn-rs` Passkey + OAuth login.
-2. Ship Public Garden Reader (with Rust-injected HTML/OG tags), Interactive D3 Knowledge Tree, 60 FPS WebGL Graph View, JSON Canvas 1.0 viewer, CodeMirror 6 online editor, Jev Triage Console, and Agent Memory Inspector.
-3. Enable the Triage Queue, Jev `Classify Now`, and Staged Proposal views inside `brain-companion` on Mac/Windows/Mobile.
-4. Run automated **Zero-Leak Verification Tests** (confirming private slugs return `404`, Cloudflare never caches authenticated HTML, `vault-only` never appears anywhere, and private wikilinks scrub to plain text on public pages).
+### Phase 4: Embedded ViteJS/React Portal, Full Vault Lock & v2 Polish (Days 7–10)
+1. Build `brain-web` (ViteJS + React + TypeScript + `@ui-sdk/react` + `dithercn.dev` ordered dither + `useViewportZoomGuard`), embed `dist/` directly inside `braind` via `rust-embed`, and configure `owner_password_hash` (`braind hash-password`), `webauthn_rp_id`, and `webauthn_rp_origin` for real `webauthn-rs` Passkeys + Argon2id password login (ADR-0013).
+2. Ship the dithered Full Vault Lock Screen, Owner Dashboard with live Per-Device Sync Telemetry (ADR-0014), Interactive D3 Knowledge Tree, 60 FPS WebGL Graph View, JSON Canvas 1.0 viewer, CodeMirror 6 online editor, Jev Triage Console, and Agent Memory Inspector.
+3. Enable live `{ type: "status" }` sync telemetry, the `Brain: View Devices Sync Status` modal, Triage Queue, Jev `Classify Now`, and Staged Proposal views inside `brain-companion` on Mac/Windows/Mobile.
+4. Run automated **v2 Zero-Leak & Gesture Verification Tests** (confirming unauthenticated `/api/notes*`, `/api/tree`, `/api/graph`, `/api/canvases*`, `/api/search`, `/api/devices`, `/api/events` return `401`; `/api/studio/*` returns `404`; unauthenticated `/n/:slug` leaks zero title/OG/HTML; Argon2id login + WebAuthn challenge succeed; trackpad pinch on `/graph`, `/canvas/*`, `/tree` keeps `window.visualViewport.scale === 1`; and `vault-only` never appears anywhere).
