@@ -1,0 +1,10 @@
+{
+  "id": "brain-companion",
+  "name": "Brain Companion",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Real-time Tailnet WebSocket sync, Jev categorization control plane, Staged Agent Proposal review, and Conflict Fork resolution for Obsidian Living Brain.",
+  "author": "Aditya Himawan",
+  "authorUrl": "https://github.com/adityahimawan",
+  "isDesktopOnly": false
+}

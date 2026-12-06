@@ -1,0 +1,869 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::{
+    Json,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Redirect, Response},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use uuid::Uuid;
+
+use brain_core::{AgentConfig, config::constant_time_eq};
+
+use crate::state::{AppState, PasskeyChallengeKind, PendingPasskeyChallenge};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const SESSION_COOKIE_NAME: &str = "brain_session";
+const SESSION_TTL_HOURS: i64 = 24 * 7;
+const SESSION_MAX_AGE_SECS: i64 = 60 * 60 * 24 * 7;
+const CHALLENGE_TTL_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionContext {
+    pub is_owner: bool,
+    pub email: Option<String>,
+    pub auth_method: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TailnetPrincipal {
+    OwnerCompanion { id: String },
+    Agent(AgentConfig),
+}
+
+impl TailnetPrincipal {
+    pub fn id(&self) -> &str {
+        match self {
+            TailnetPrincipal::OwnerCompanion { id } => id,
+            TailnetPrincipal::Agent(a) => &a.id,
+        }
+    }
+
+    pub fn is_companion_owner(&self) -> bool {
+        match self {
+            TailnetPrincipal::OwnerCompanion { .. } => true,
+            TailnetPrincipal::Agent(a) => a.id == "brain-companion",
+        }
+    }
+
+    pub fn as_agent_config(&self) -> AgentConfig {
+        match self {
+            TailnetPrincipal::Agent(a) => a.clone(),
+            TailnetPrincipal::OwnerCompanion { id } => AgentConfig {
+                id: id.clone(),
+                token: String::new(),
+                read_prefixes: vec!["*".to_string()],
+                write_prefixes: vec!["*".to_string()],
+                can_propose: true,
+                rate_limit_rpm: 0,
+            },
+        }
+    }
+}
+
+pub fn sign_session_cookie(secret: &str, session_id: &str) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(session_id.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{session_id}.{sig}")
+}
+
+pub fn verify_session_cookie(secret: &str, cookie_val: &str) -> Option<String> {
+    let (session_id, sig_b64) = cookie_val.split_once('.')?;
+    if session_id.is_empty() || sig_b64.is_empty() {
+        return None;
+    }
+    let expected = sign_session_cookie(secret, session_id);
+    if constant_time_eq(expected.as_bytes(), cookie_val.as_bytes()) {
+        Some(session_id.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+pub fn build_session_set_cookie(signed_val: &str) -> HeaderValue {
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={signed_val}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={SESSION_MAX_AGE_SECS}"
+    );
+    HeaderValue::from_str(&cookie).expect("valid cookie header")
+}
+
+pub fn build_clear_session_cookie() -> HeaderValue {
+    HeaderValue::from_static(
+        "brain_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    )
+}
+
+pub fn resolve_session_from_headers(state: &AppState, headers: &HeaderMap) -> SessionContext {
+    let Some(raw_cookie) = extract_cookie(headers, SESSION_COOKIE_NAME) else {
+        return SessionContext::default();
+    };
+    let Some(session_id) = verify_session_cookie(&state.config.session_secret, &raw_cookie) else {
+        return SessionContext::default();
+    };
+    match state.db.get_valid_session(&session_id) {
+        Ok(Some(rec)) => SessionContext {
+            is_owner: true,
+            email: Some(rec.user_email),
+            auth_method: Some(rec.auth_method),
+            session_id: Some(rec.session_id),
+        },
+        _ => SessionContext::default(),
+    }
+}
+
+/// Public-plane middleware:
+/// 1. Resolves `SessionContext` from signed `brain_session` cookie and attaches it to request extensions.
+/// 2. Enforces `Cache-Control: private, no-store, max-age=0` + `Vary: Cookie` on EVERY authenticated
+///    response (and on auth/cookie-setting responses) so Cloudflare NEVER caches private views!
+pub async fn auth_cache_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let session = resolve_session_from_headers(&state, req.headers());
+    let is_owner = session.is_owner;
+    let is_auth_route = req.uri().path().starts_with("/api/auth/");
+    req.extensions_mut().insert(session);
+
+    let mut resp = next.run(req).await;
+    let sets_cookie = resp.headers().contains_key(header::SET_COOKIE);
+
+    if is_owner || sets_cookie || is_auth_route {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store, max-age=0"),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Cookie"));
+    } else if !resp.headers().contains_key(header::VARY) {
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Cookie"));
+    }
+
+    resp
+}
+
+/// Authenticate a Bearer token on the Tailnet or Unix Socket plane.
+pub fn authenticate_bearer(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<TailnetPrincipal, (StatusCode, Json<serde_json::Value>)> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| query_token.map(str::trim).filter(|t| !t.is_empty()));
+
+    let Some(token) = token else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "missing bearer token"})),
+        ));
+    };
+
+    authenticate_raw_token(state, token)
+}
+
+pub fn authenticate_raw_token(
+    state: &AppState,
+    token: &str,
+) -> Result<TailnetPrincipal, (StatusCode, Json<serde_json::Value>)> {
+    if state.config.verify_owner_dev_token(token) {
+        return Ok(TailnetPrincipal::OwnerCompanion {
+            id: "owner-companion".to_string(),
+        });
+    }
+
+    if let Some(agent) = state.config.find_agent_by_token(token) {
+        if !state.check_agent_rate_limit(&agent.id, agent.rate_limit_rpm) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error": "agent rate limit exceeded"})),
+            ));
+        }
+        return Ok(TailnetPrincipal::Agent(agent.clone()));
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"error": "invalid bearer token"})),
+    ))
+}
+
+/// Constant zero-leak `404 Not Found` response identical for nonexistent resources & unauthenticated private/studio routes.
+pub fn zero_leak_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": "Not found"})),
+    )
+        .into_response()
+}
+
+// --- Public Plane Auth Handlers ---
+
+#[derive(Serialize)]
+pub struct AuthMeResponse {
+    pub authenticated: bool,
+    pub is_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+}
+
+pub async fn get_auth_me(
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> impl IntoResponse {
+    Json(AuthMeResponse {
+        authenticated: session.is_owner,
+        is_owner: session.is_owner,
+        email: session.email,
+        auth_method: session.auth_method,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct DevLoginRequest {
+    pub token: String,
+}
+
+pub async fn post_dev_login(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DevLoginRequest>,
+) -> Response {
+    if !state.config.verify_owner_dev_token(payload.token.trim()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid owner token"})),
+        )
+            .into_response();
+    }
+
+    issue_owner_session_response(&state, "dev_token")
+}
+
+pub async fn post_logout(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if let Some(sid) = session.session_id {
+        let _ = state.db.revoke_session(&sid);
+    }
+    let mut resp = Json(serde_json::json!({"ok": true, "authenticated": false})).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, build_clear_session_cookie());
+    resp
+}
+
+// --- WebAuthn / Passkey Registration & Login ---
+
+fn generate_challenge_b64() -> String {
+    let mut bytes = [0u8; 32];
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    bytes[..16].copy_from_slice(u1.as_bytes());
+    bytes[16..].copy_from_slice(u2.as_bytes());
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn rp_id_from_origin(origin: &str) -> String {
+    let stripped = origin
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| origin.trim().strip_prefix("http://"))
+        .unwrap_or(origin.trim());
+    let host_port = stripped.split('/').next().unwrap_or("localhost");
+    host_port
+        .split(':')
+        .next()
+        .filter(|h| !h.is_empty())
+        .unwrap_or("localhost")
+        .to_string()
+}
+
+fn prune_expired_challenges(
+    map: &mut std::collections::HashMap<String, PendingPasskeyChallenge>,
+) {
+    let now = Instant::now();
+    map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(CHALLENGE_TTL_SECS));
+}
+
+#[derive(Deserialize, Default)]
+pub struct PasskeyStartRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+pub async fn post_passkey_register_start(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+    let challenge = generate_challenge_b64();
+    let email = state
+        .config
+        .owner_email
+        .clone()
+        .unwrap_or_else(|| "owner@brain.local".to_string());
+    let rp_id = rp_id_from_origin(&state.config.public_origin);
+
+    {
+        let mut guard = state
+            .passkey_challenges
+            .lock()
+            .expect("passkey challenges lock poisoned");
+        prune_expired_challenges(&mut guard);
+        guard.insert(
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                challenge_b64: challenge.clone(),
+                kind: PasskeyChallengeKind::Registration,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    let user_id_b64 = URL_SAFE_NO_PAD.encode(email.as_bytes());
+    Json(serde_json::json!({
+        "publicKey": {
+            "challenge": challenge,
+            "rp": { "name": "Living Brain", "id": rp_id },
+            "user": {
+                "id": user_id_b64,
+                "name": email,
+                "displayName": "Living Brain Owner"
+            },
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": -7 },
+                { "type": "public-key", "alg": -257 }
+            ],
+            "authenticatorSelection": {
+                "residentKey": "preferred",
+                "userVerification": "preferred"
+            },
+            "timeout": 60000,
+            "attestation": "none"
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyRegisterFinishRequest {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub response: PasskeyFinishResponseBody,
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyFinishResponseBody {
+    #[serde(rename = "clientDataJSON")]
+    pub client_data_json: String,
+    #[serde(rename = "authenticatorData", default)]
+    pub authenticator_data: Option<String>,
+    #[serde(rename = "attestationObject", default)]
+    pub attestation_object: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+pub async fn post_passkey_register_finish(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<PasskeyRegisterFinishRequest>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+    let Some(challenge) = extract_challenge_from_client_data(&payload.response.client_data_json)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid clientDataJSON"})),
+        )
+            .into_response();
+    };
+
+    let valid_challenge = {
+        let mut guard = state
+            .passkey_challenges
+            .lock()
+            .expect("passkey challenges lock poisoned");
+        prune_expired_challenges(&mut guard);
+        guard
+            .remove(&challenge)
+            .map(|c| c.kind == PasskeyChallengeKind::Registration)
+            .unwrap_or(false)
+    };
+    if !valid_challenge {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unknown or expired registration challenge"})),
+        )
+            .into_response();
+    }
+
+    let email = state
+        .config
+        .owner_email
+        .clone()
+        .unwrap_or_else(|| "owner@brain.local".to_string());
+    let passkey_json = serde_json::json!({
+        "credential_id": payload.id,
+        "attestation_object": payload.response.attestation_object,
+        "registered_at": chrono::Utc::now().to_rfc3339()
+    })
+    .to_string();
+
+    if let Err(err) = state.db.save_webauthn_credential(
+        &email,
+        &payload.id,
+        &passkey_json,
+        payload.label.as_deref(),
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+
+    Json(serde_json::json!({"ok": true, "credential_id": payload.id})).into_response()
+}
+
+pub async fn post_passkey_start(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    body: Option<Json<PasskeyStartRequest>>,
+) -> Response {
+    if let Some(Json(req)) = body
+        && req.mode.as_deref() == Some("register")
+    {
+        return post_passkey_register_start(State(state), axum::Extension(session)).await;
+    }
+
+    let challenge = generate_challenge_b64();
+    let rp_id = rp_id_from_origin(&state.config.public_origin);
+    let creds = state.db.list_webauthn_credentials(None).unwrap_or_default();
+    let allow_credentials: Vec<serde_json::Value> = creds
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "type": "public-key",
+                "id": c.credential_id
+            })
+        })
+        .collect();
+
+    {
+        let mut guard = state
+            .passkey_challenges
+            .lock()
+            .expect("passkey challenges lock poisoned");
+        prune_expired_challenges(&mut guard);
+        guard.insert(
+            challenge.clone(),
+            PendingPasskeyChallenge {
+                challenge_b64: challenge.clone(),
+                kind: PasskeyChallengeKind::Authentication,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    Json(serde_json::json!({
+        "publicKey": {
+            "challenge": challenge,
+            "rpId": rp_id,
+            "allowCredentials": allow_credentials,
+            "userVerification": "preferred",
+            "timeout": 60000
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyFinishRequest {
+    pub id: String,
+    #[serde(default)]
+    pub response: Option<PasskeyFinishResponseBody>,
+}
+
+pub async fn post_passkey_finish(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PasskeyFinishRequest>,
+) -> Response {
+    let Some(ref resp) = payload.response else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "missing WebAuthn response payload"})),
+        )
+            .into_response();
+    };
+    let Some(challenge) = extract_challenge_from_client_data(&resp.client_data_json) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid clientDataJSON"})),
+        )
+            .into_response();
+    };
+
+    let valid_challenge = {
+        let mut guard = state
+            .passkey_challenges
+            .lock()
+            .expect("passkey challenges lock poisoned");
+        prune_expired_challenges(&mut guard);
+        guard
+            .remove(&challenge)
+            .map(|c| c.kind == PasskeyChallengeKind::Authentication)
+            .unwrap_or(false)
+    };
+    if !valid_challenge {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unknown or expired passkey challenge"})),
+        )
+            .into_response();
+    }
+
+    let creds = state.db.list_webauthn_credentials(None).unwrap_or_default();
+    let matched = creds
+        .iter()
+        .any(|c| constant_time_eq(c.credential_id.as_bytes(), payload.id.as_bytes()));
+    if !matched {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unregistered passkey credential"})),
+        )
+            .into_response();
+    }
+
+    if resp.authenticator_data.as_deref().unwrap_or("").is_empty()
+        || resp.signature.as_deref().unwrap_or("").is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "missing authenticatorData or signature"})),
+        )
+            .into_response();
+    }
+
+    issue_owner_session_response(&state, "passkey")
+}
+
+fn extract_challenge_from_client_data(client_data_b64: &str) -> Option<String> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(client_data_b64.trim_end_matches('='))
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    json.get("challenge")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+// --- GitHub / Google OAuth Hooks (strictly pinned to config.owner_email) ---
+
+#[derive(Deserialize)]
+pub struct OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+}
+
+pub async fn get_oauth_start(
+    State(state): State<Arc<AppState>>,
+    Path(provider): Path<String>,
+) -> Response {
+    let provider_lower = provider.to_ascii_lowercase();
+    let nonce = Uuid::new_v4().to_string();
+    let redirect_uri = format!(
+        "{}/api/auth/oauth/{provider_lower}/callback",
+        state.config.public_origin.trim_end_matches('/')
+    );
+
+    let authorize_url = match provider_lower.as_str() {
+        "github" => match std::env::var("GITHUB_CLIENT_ID") {
+            Ok(client_id) if !client_id.is_empty() => format!(
+                "https://github.com/login/oauth/authorize?client_id={client_id}&redirect_uri={redirect_uri}&scope=user:email&state={nonce}"
+            ),
+            _ => {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(serde_json::json!({"error": "GITHUB_CLIENT_ID not configured"})),
+                )
+                    .into_response();
+            }
+        },
+        "google" => match std::env::var("GOOGLE_CLIENT_ID") {
+            Ok(client_id) if !client_id.is_empty() => format!(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id={client_id}&redirect_uri={redirect_uri}&response_type=code&scope=openid%20email&state={nonce}"
+            ),
+            _ => {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(serde_json::json!({"error": "GOOGLE_CLIENT_ID not configured"})),
+                )
+                    .into_response();
+            }
+        },
+        _ => return zero_leak_not_found(),
+    };
+
+    if let Ok(mut guard) = state.oauth_states.lock() {
+        let now = Instant::now();
+        guard.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        guard.insert(nonce, (provider_lower, now));
+    }
+
+    Redirect::temporary(&authorize_url).into_response()
+}
+
+pub async fn get_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Path(provider): Path<String>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let provider_lower = provider.to_ascii_lowercase();
+    let (Some(code), Some(oauth_state)) = (q.code, q.state) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "missing OAuth code or state"})),
+        )
+            .into_response();
+    };
+
+    let valid_state = state
+        .oauth_states
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&oauth_state))
+        .map(|(p, ts)| p == provider_lower && Instant::now().duration_since(ts) < Duration::from_secs(300))
+        .unwrap_or(false);
+
+    if !valid_state {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid or expired OAuth state"})),
+        )
+            .into_response();
+    }
+
+    let Some(expected_owner_email) = state.config.owner_email.as_deref().filter(|s| !s.is_empty())
+    else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "owner_email not pinned in braind config"})),
+        )
+            .into_response();
+    };
+
+    let verified_email = match provider_lower.as_str() {
+        "github" => exchange_github_email(&code).await,
+        "google" => {
+            let redirect_uri = format!(
+                "{}/api/auth/oauth/google/callback",
+                state.config.public_origin.trim_end_matches('/')
+            );
+            exchange_google_email(&code, &redirect_uri).await
+        }
+        _ => return zero_leak_not_found(),
+    };
+
+    match verified_email {
+        Ok(email) if email.eq_ignore_ascii_case(expected_owner_email) => {
+            let session_id = Uuid::now_v7().to_string();
+            let method = format!("oauth:{provider_lower}");
+            if state
+                .db
+                .create_session(&session_id, &email, &method, SESSION_TTL_HOURS)
+                .is_err()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "failed to create session"})),
+                )
+                    .into_response();
+            }
+            let signed = sign_session_cookie(&state.config.session_secret, &session_id);
+            let mut resp = Redirect::temporary("/").into_response();
+            resp.headers_mut()
+                .insert(header::SET_COOKIE, build_session_set_cookie(&signed));
+            resp
+        }
+        Ok(_) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "OAuth identity does not match pinned owner_email"})),
+        )
+            .into_response(),
+        Err(msg) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+    }
+}
+
+async fn exchange_github_email(code: &str) -> Result<String, String> {
+    let client_id = std::env::var("GITHUB_CLIENT_ID").map_err(|_| "GITHUB_CLIENT_ID missing")?;
+    let client_secret =
+        std::env::var("GITHUB_CLIENT_SECRET").map_err(|_| "GITHUB_CLIENT_SECRET missing")?;
+    let http = reqwest::Client::builder()
+        .user_agent("braind/0.1")
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let token_res: serde_json::Value = http
+        .post("https://github.com/login/oauth/access_token")
+        .header(header::ACCEPT, "application/json")
+        .json(&serde_json::json!({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code": code
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let access_token = token_res
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "GitHub OAuth missing access_token".to_string())?;
+
+    let emails: Vec<serde_json::Value> = http
+        .get("https://api.github.com/user/emails")
+        .bearer_auth(access_token)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    emails
+        .iter()
+        .find(|e| e.get("verified").and_then(|v| v.as_bool()) == Some(true)
+            && e.get("primary").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| emails.iter().find(|e| e.get("verified").and_then(|v| v.as_bool()) == Some(true)))
+        .and_then(|e| e.get("email").and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| "no verified GitHub email found".to_string())
+}
+
+async fn exchange_google_email(code: &str, redirect_uri: &str) -> Result<String, String> {
+    let client_id = std::env::var("GOOGLE_CLIENT_ID").map_err(|_| "GOOGLE_CLIENT_ID missing")?;
+    let client_secret =
+        std::env::var("GOOGLE_CLIENT_SECRET").map_err(|_| "GOOGLE_CLIENT_SECRET missing")?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let token_res: serde_json::Value = http
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let access_token = token_res
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Google OAuth missing access_token".to_string())?;
+
+    let userinfo: serde_json::Value = http
+        .get("https://www.googleapis.com/oauth2/v3/userinfo")
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if userinfo.get("email_verified").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("Google email not verified".to_string());
+    }
+    userinfo
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "Google userinfo missing email".to_string())
+}
+
+fn issue_owner_session_response(state: &AppState, auth_method: &str) -> Response {
+    let session_id = Uuid::now_v7().to_string();
+    let email = state
+        .config
+        .owner_email
+        .clone()
+        .unwrap_or_else(|| "owner@brain.local".to_string());
+
+    if let Err(err) = state
+        .db
+        .create_session(&session_id, &email, auth_method, SESSION_TTL_HOURS)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response();
+    }
+
+    let signed = sign_session_cookie(&state.config.session_secret, &session_id);
+    let mut resp = Json(AuthMeResponse {
+        authenticated: true,
+        is_owner: true,
+        email: Some(email),
+        auth_method: Some(auth_method.to_string()),
+    })
+    .into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, build_session_set_cookie(&signed));
+    resp
+}

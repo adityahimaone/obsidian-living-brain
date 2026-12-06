@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "obsidian-brain": {
+      "serverUrl": "http://brain-vps.tailnet.ts.net:8787/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BRAIN_ANTIGRAVITY_TOKEN}"
+      }
+    }
+  }
+}

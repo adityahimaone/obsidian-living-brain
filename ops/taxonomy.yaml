@@ -1,0 +1,157 @@
+# Obsidian Living Brain — Canonical Knowledge Tree & Jev Taxonomy Manifest
+# Deployed to: <vault>/_system/taxonomy.yaml
+#
+# Single source of truth for:
+#   1. Jev System-1 `Choice` primary classification (`tree_path`) & multi-axis `Noul` facets (`tree_facets`)
+#   2. Disk Spine auto-filing target directories (`disk_dir`)
+#   3. Living Knowledge Tree UI & auto-generated 60-Canvases/*.canvas projections
+#
+# Tuning tip: Review `_system/jev-feedback.jsonl` weekly and sharpen `description` strings
+# where two sibling nodes are frequently confused.
+
+version: 1
+confidence_auto_file: 0.85
+sensitive_block_threshold: 0.20
+
+roots:
+  - id: engineering
+    label: "Engineering & Dev"
+    color: "#3b82f6"
+    disk_dir: "30-Knowledge/Dev"
+    description: "Software engineering, systems architecture, infrastructure, servers, databases, frontend, and security."
+    children:
+      - id: engineering/infra
+        label: "Infrastructure & VPS"
+        disk_dir: "30-Knowledge/Dev"
+        description: "Linux administration, VPS hardening, systemd, Nginx, Apache, PHP migrations, Docker, Tailscale WireGuard, Cloudflare TLS, DNS, UFW firewalls, and backups."
+      - id: engineering/backend
+        label: "Backend & Systems"
+        disk_dir: "30-Knowledge/Dev"
+        description: "Rust, Go, Node.js, REST/WebSocket APIs, SQLite FTS5/vec, distributed sync protocols, MCP servers, event buses, and systems programming."
+      - id: engineering/frontend
+        label: "Frontend & UI Craft"
+        disk_dir: "30-Knowledge/Dev"
+        description: "React, Vite, TypeScript, CSS design systems, CodeMirror, D3 visualizations, WebGL graphs, JSON Canvas, accessibility, and responsive web UX."
+      - id: engineering/architecture
+        label: "Architecture & ADRs"
+        disk_dir: "30-Knowledge/Concepts"
+        description: "Architecture Decision Records, domain-driven design, system diagrams, RFCs, trade-off analyses, and high-level technical blueprints."
+      - id: engineering/security
+        label: "Security & Privacy"
+        disk_dir: "30-Knowledge/Dev"
+        description: "Authentication, WebAuthn Passkeys, OAuth, zero-leak access controls, encryption, LUKS, threat modeling, and secret hygiene (non-secret conceptual notes only)."
+
+  - id: skills
+    label: "Skills & Playbooks"
+    color: "#8b5cf6"
+    disk_dir: "30-Knowledge/Skills"
+    description: "Reusable agent skills, prompt playbooks, design craft references, and repeatable technical SOPs."
+    children:
+      - id: skills/ai-agents
+        label: "Agent Skills & Prompts"
+        disk_dir: "30-Knowledge/Skills"
+        description: "Reusable SKILL.md definitions, system prompts, tool-use workflows, and instructions for Antigravity, Claude Code, Codex, Cursor, and Hermes Agent."
+      - id: skills/design
+        label: "Design & Motion Skills"
+        disk_dir: "30-Knowledge/Skills"
+        description: "Typography systems, anti-slop UI craft, brand identity playbooks, GSAP motion choreography, color tokens, and visual review checklists."
+      - id: skills/engineering
+        label: "Engineering SOPs & Tooling"
+        disk_dir: "30-Knowledge/Skills"
+        description: "Debugging recipes, performance profiling, testing checklists, reverse-engineering procedures, Git workflows, and CLI power-user playbooks."
+      - id: skills/productivity
+        label: "Knowledge & Workflow Playbooks"
+        disk_dir: "30-Knowledge/Skills"
+        description: "Obsidian vault workflows, note-taking methods, MOC templates, taxonomy curation, and personal automation routines."
+
+  - id: markets
+    label: "Trading & Markets"
+    color: "#10b981"
+    disk_dir: "20-Areas/Trading"
+    description: "Equity research, automated stock screening, trading strategies, technical/fundamental analysis, and risk management."
+    children:
+      - id: markets/stockpick-daily
+        label: "Daily Stockpicks"
+        disk_dir: "40-Agents/Stockpick-Daily"
+        description: "Automated daily stock screening reports, IDX/US daily watchlists, momentum scans, entry/stop-loss alerts, and market open/close briefs."
+      - id: markets/research
+        label: "Stockpick & Company Research"
+        disk_dir: "20-Areas/Trading"
+        description: "Deep-dive ticker theses, earnings summaries, sector rotations, valuation notes, and multi-day stockpick conviction lists."
+      - id: markets/strategies
+        label: "Trading Strategies & Risk"
+        disk_dir: "20-Areas/Trading"
+        description: "Trading rules, entry/exit playbooks, backtest results, position sizing formulas, trading psychology, and trade post-mortems."
+      - id: markets/macro
+        label: "Macro & Market Regimes"
+        disk_dir: "20-Areas/Trading"
+        description: "Central bank policy, interest rates, inflation, commodities, FX trends, and broader macroeconomic catalysts."
+
+  - id: study
+    label: "Study & CPNS 2026"
+    color: "#f59e0b"
+    disk_dir: "10-Projects/CPNS-2026"
+    description: "Structured exam preparation, CPNS 2026 SKD study notes, mock exams, flashcards, and study schedules."
+    children:
+      - id: study/cpns-twk
+        label: "CPNS — TWK (Wawasan Kebangsaan)"
+        disk_dir: "10-Projects/CPNS-2026/01-TWK"
+        description: "Tes Wawasan Kebangsaan: Pancasila, UUD 1945, Bhinneka Tunggal Ika, NKRI, nasionalisme, integritas, bela negara, pilar negara, dan bahasa Indonesia."
+      - id: study/cpns-tiu
+        label: "CPNS — TIU (Intelegensia Umum)"
+        disk_dir: "10-Projects/CPNS-2026/02-TIU"
+        description: "Tes Intelegensia Umum: analogi verbal, silogisme, logika analitis, deret angka, berhitung cepat, perbandingan kuantitatif, dan penalaran figural."
+      - id: study/cpns-tkp
+        label: "CPNS — TKP (Karakteristik Pribadi)"
+        disk_dir: "10-Projects/CPNS-2026/03-TKP"
+        description: "Tes Karakteristik Pribadi: pelayanan publik, jejaring kerja, sosial budaya, teknologi informasi dan komunikasi (TIK), profesionalisme, dan anti-radikalisme."
+      - id: study/cpns-practice
+        label: "CPNS — Mock Exams, Flashcards & Plan"
+        disk_dir: "10-Projects/CPNS-2026/04-Mock-Exams"
+        description: "CPNS tryout reviews, score error analyses, spaced-repetition flashcards, study timetables, and official exam references."
+
+  - id: agents
+    label: "Agent Memory & Ops"
+    color: "#ec4899"
+    disk_dir: "40-Agents/Memory"
+    description: "Autonomous agent memory, Hermes Agent runtime logs, cross-session episodic knowledge, and agent operations."
+    children:
+      - id: agents/hermes
+        label: "Hermes Agent"
+        disk_dir: "40-Agents/Hermes"
+        description: "Hermes Agent runtime configuration, VPS deployment logs, autonomous task outcomes, capability notes, and Hermes-specific lessons learned."
+      - id: agents/episodic
+        label: "Episodic & Semantic Memory"
+        disk_dir: "40-Agents/Memory"
+        description: "Cross-agent shared memory: resolved bugs, architectural decisions, user preferences, environment facts, and reusable troubleshooting discoveries."
+      - id: agents/digests
+        label: "Daily Digests & Telemetry"
+        disk_dir: "50-Daily"
+        description: "Automated daily summaries, cron job reports, vault health digests, and periodic activity rollups generated by agents."
+
+  - id: work-life
+    label: "Work, Projects & Personal"
+    color: "#64748b"
+    disk_dir: "20-Areas/Work"
+    description: "Day-to-day professional work, active non-exam projects, meeting notes, actionable task lists, and personal life notes."
+    children:
+      - id: work-life/work
+        label: "Work & Career"
+        disk_dir: "20-Areas/Work"
+        description: "Employer responsibilities, career planning, sprint notes, team processes, performance reviews, and workplace documentation."
+      - id: work-life/projects
+        label: "Active Projects"
+        disk_dir: "10-Projects"
+        description: "Bounded personal or engineering initiatives with concrete milestones, launch checklists, and delivery deadlines."
+      - id: work-life/meetings
+        label: "Meetings"
+        disk_dir: "20-Areas/Meetings"
+        description: "1-on-1 agendas, standup summaries, stakeholder sync notes, decisions made in calls, and follow-up action items."
+      - id: work-life/tasks
+        label: "Tasks & Planning"
+        disk_dir: "20-Areas/Tasks"
+        description: "Actionable to-do lists, weekly priorities, checklists, and operational reminders."
+      - id: work-life/personal
+        label: "Personal & Reflections"
+        disk_dir: "20-Areas/Personal"
+        description: "Personal goals, journaling, reading notes, health habits, travel plans, and non-sensitive life administration."

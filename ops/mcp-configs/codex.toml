@@ -1,0 +1,8 @@
+# OpenAI Codex CLI — ~/.codex/config.toml snippet
+# Export BRAIN_CODEX_TOKEN in your shell profile before launching `codex`.
+
+[mcp_servers.obsidian_brain]
+url = "http://brain-vps.tailnet.ts.net:8787/mcp"
+bearer_token_env_var = "BRAIN_CODEX_TOKEN"
+startup_timeout_sec = 10
+tool_timeout_sec = 30

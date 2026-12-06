@@ -1,0 +1,75 @@
+[Unit]
+Description=Obsidian Living Brain Core Daemon (braind)
+Documentation=https://github.com/your-org/obsidian-memory-architecture
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=brain
+Group=brain
+
+# Runtime and state directories managed automatically by systemd
+RuntimeDirectory=braind
+RuntimeDirectoryMode=0750
+StateDirectory=brain
+StateDirectoryMode=0750
+WorkingDirectory=/srv/brain/vault
+
+# Optional secrets file (JEV_API_KEY, EMBEDDING_API_KEY, etc.) — chmod 600
+EnvironmentFile=-/etc/braind/braind.env
+Environment=RUST_LOG=braind=info,brain_core=info,tower_http=warn
+
+ExecStart=/usr/local/bin/braind serve --config /etc/braind/braind.toml
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Restart & Watchdog resilience
+Restart=always
+RestartSec=2s
+StartLimitBurst=5
+StartLimitIntervalSec=60s
+TimeoutStopSec=15s
+KillMode=mixed
+
+# Ultra-lightweight Rust memory envelope (~12-25 MB idle, <40 MB burst)
+MemoryAccounting=true
+MemoryHigh=40M
+MemoryMax=64M
+TasksMax=64
+LimitNOFILE=4096
+
+# Bind :443 directly without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Filesystem & kernel sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/srv/brain /var/lib/brain /run/braind
+ReadOnlyPaths=/etc/braind
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+UMask=0027
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=braind
+
+[Install]
+WantedBy=multi-user.target

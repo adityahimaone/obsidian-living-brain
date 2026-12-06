@@ -1,0 +1,660 @@
+import { describe, expect, it, vi } from "vitest";
+import { BrainApiClient, HttpRequestOptions, HttpResponse } from "../api";
+import {
+  SyncEngine,
+  SyncStatePersistence,
+  SyncVaultAdapter,
+  SyncWebSocketLike,
+} from "../sync";
+import {
+  BrainCompanionSettings,
+  DEFAULT_EXCLUDED_PREFIXES,
+  SyncChangeRecord,
+  SyncStatusSnapshot,
+} from "../types";
+import {
+  buildWsUrl,
+  classifyDiffLine,
+  extractFrontmatterId,
+  formatStatusBarText,
+  isExcludedPath,
+  parseConflictForkPath,
+  sha256Hex,
+} from "../utils";
+
+class MemoryVault implements SyncVaultAdapter {
+  readonly files = new Map<string, string>();
+  writeCalls = 0;
+  deleteCalls = 0;
+  renameCalls = 0;
+
+  async exists(relPath: string): Promise<boolean> {
+    return this.files.has(relPath);
+  }
+
+  async read(relPath: string): Promise<string | null> {
+    return this.files.get(relPath) ?? null;
+  }
+
+  async write(relPath: string, content: string): Promise<void> {
+    this.writeCalls += 1;
+    this.files.set(relPath, content);
+  }
+
+  async delete(relPath: string): Promise<void> {
+    this.deleteCalls += 1;
+    this.files.delete(relPath);
+  }
+
+  async rename(oldPath: string, newPath: string): Promise<void> {
+    this.renameCalls += 1;
+    const content = this.files.get(oldPath);
+    if (content !== undefined) {
+      this.files.delete(oldPath);
+      this.files.set(newPath, content);
+    }
+  }
+
+  async listFiles(): Promise<string[]> {
+    return Array.from(this.files.keys());
+  }
+}
+
+class FakeWebSocket implements SyncWebSocketLike {
+  readyState = 0; // CONNECTING
+  readonly sent: string[] = [];
+  onopen: ((ev?: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onerror: ((ev?: unknown) => void) | null = null;
+  onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
+
+  constructor(public readonly url: string) {}
+
+  open(): void {
+    this.readyState = 1; // OPEN
+    this.onopen?.();
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  emitServerFrame(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+
+  close(): void {
+    this.readyState = 3; // CLOSED
+    this.onclose?.({ code: 1000 });
+  }
+
+  sentFrames(): Record<string, unknown>[] {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  }
+}
+
+function makeSettings(
+  overrides: Partial<BrainCompanionSettings> = {}
+): BrainCompanionSettings {
+  return {
+    serverUrl: "https://brain-vps.tailnet.ts.net:8787",
+    bearerToken: "test-companion-token",
+    deviceName: "macbook-test",
+    autoSync: true,
+    syncIntervalSec: 60,
+    excludedPrefixes: [...DEFAULT_EXCLUDED_PREFIXES],
+    ...overrides,
+  };
+}
+
+function makeHarness(opts: {
+  initialState?: SyncStatePersistence;
+  settings?: Partial<BrainCompanionSettings>;
+  changesResponse?: { latest_seq: number; changes: SyncChangeRecord[] };
+  remoteFiles?: Record<string, string>;
+  health?: Record<string, unknown>;
+} = {}) {
+  const vault = new MemoryVault();
+  const settings = makeSettings(opts.settings);
+  const sockets: FakeWebSocket[] = [];
+  const notifications: string[] = [];
+  const conflicts: Array<{ relPath: string; forkPath: string }> = [];
+  const persistedSnapshots: SyncStatePersistence[] = [];
+  const statuses: SyncStatusSnapshot[] = [];
+
+  const transport = vi.fn(
+    async (req: HttpRequestOptions): Promise<HttpResponse> => {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/health") {
+        const body = opts.health ?? {
+          status: "ok",
+          sync_seq: opts.changesResponse?.latest_seq ?? 0,
+          triage_count: 0,
+          proposal_count: 0,
+          conflict_count: 0,
+        };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      if (url.pathname === "/sync/changes") {
+        const body = opts.changesResponse ?? { latest_seq: 0, changes: [] };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      if (url.pathname === "/sync/file") {
+        const filePath = url.searchParams.get("path") ?? "";
+        const content = opts.remoteFiles?.[filePath] ?? "";
+        const sha = await sha256Hex(content);
+        const body = {
+          rel_path: filePath,
+          content,
+          content_sha256: sha,
+        };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      return { status: 404, text: "not found", json: null };
+    }
+  );
+
+  const api = new BrainApiClient(() => settings, transport);
+
+  const engine = new SyncEngine({
+    vault,
+    api,
+    getSettings: () => settings,
+    initialState: opts.initialState ?? { lastSyncSeq: 0, knownHashes: {} },
+    persistState: async (state) => {
+      persistedSnapshots.push({
+        lastSyncSeq: state.lastSyncSeq,
+        knownHashes: { ...state.knownHashes },
+      });
+    },
+    notify: (msg) => notifications.push(msg),
+    onStatusChange: (s) => statuses.push(s),
+    onConflictFork: (relPath, forkPath) => conflicts.push({ relPath, forkPath }),
+    webSocketFactory: (url) => {
+      const sock = new FakeWebSocket(url);
+      sockets.push(sock);
+      return sock;
+    },
+    debounceMs: 10,
+    remoteEchoTtlMs: 100,
+  });
+
+  return {
+    vault,
+    settings,
+    sockets,
+    notifications,
+    conflicts,
+    persistedSnapshots,
+    statuses,
+    transport,
+    api,
+    engine,
+  };
+}
+
+describe("Web Crypto SHA-256 & utility helpers", () => {
+  it("computes standard SHA-256 hex digest using Web Crypto API", async () => {
+    const hash = await sha256Hex("hello");
+    expect(hash).toBe(
+      "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+  });
+
+  it("builds mobile-safe wss:// URL with device, since, and token query params", () => {
+    const url = buildWsUrl(
+      "https://brain-vps.tailnet.ts.net:8787/",
+      "iphone-16",
+      142,
+      "tok_abc"
+    );
+    expect(url).toBe(
+      "wss://brain-vps.tailnet.ts.net:8787/sync/ws?device=iphone-16&since=142&token=tok_abc"
+    );
+  });
+
+  it("extracts frontmatter UUIDv7 id, parses conflict fork path, classifies diff, and formats status bar", () => {
+    const md = `---\nid: 019b8f2a-4c1d-7a2e-9b10-3f8a1c2d4e5f\ntitle: "Test"\n---\nBody`;
+    expect(extractFrontmatterId(md)).toBe(
+      "019b8f2a-4c1d-7a2e-9b10-3f8a1c2d4e5f"
+    );
+
+    const parsed = parseConflictForkPath(
+      "_system/_conflicts/tailscale.2026-12-06T12-30-00Z.human-iphone.conflict.md"
+    );
+    expect(parsed.slug).toBe("tailscale");
+    expect(parsed.timestamp).toBe("2026-12-06T12-30-00Z");
+    expect(parsed.losingActor).toBe("human-iphone");
+
+    expect(classifyDiffLine("@@ -1,3 +1,4 @@")).toBe("hunk");
+    expect(classifyDiffLine("+added line")).toBe("add");
+    expect(classifyDiffLine("-removed line")).toBe("del");
+    expect(classifyDiffLine("--- a/note.md")).toBe("meta");
+    expect(classifyDiffLine(" unchanged")).toBe("ctx");
+
+    expect(
+      formatStatusBarText({
+        state: "synced",
+        lastSyncSeq: 142,
+        triageCount: 2,
+        proposalCount: 1,
+        conflictCount: 0,
+        lastError: null,
+      })
+    ).toBe("Brain: Synced #142 · 2 Triage · 1 Proposal");
+  });
+});
+
+describe("Excluded vault-only path filtering", () => {
+  it("hard-blocks Keys/, Finance/, .obsidian/, .trash/, .git/, secrets, and custom prefixes", () => {
+    const prefixes = ["Keys/", "Finance/", "ScratchPrivate/"];
+    expect(isExcludedPath("Keys/aws-root.md", prefixes)).toBe(true);
+    expect(isExcludedPath("Notes/Keys/ssh-keys.md", prefixes)).toBe(true);
+    expect(isExcludedPath("Finance/bank-accounts.md", prefixes)).toBe(true);
+    expect(isExcludedPath("Notes/Finance/tax-2026.md", prefixes)).toBe(true);
+    expect(isExcludedPath(".obsidian/workspace.json", prefixes)).toBe(true);
+    expect(isExcludedPath(".trash/old-note.md", prefixes)).toBe(true);
+    expect(isExcludedPath(".git/HEAD", prefixes)).toBe(true);
+    expect(isExcludedPath("30-Knowledge/Dev/.env", prefixes)).toBe(true);
+    expect(isExcludedPath("30-Knowledge/Dev/origin.key", prefixes)).toBe(true);
+    expect(isExcludedPath("ScratchPrivate/draft.md", prefixes)).toBe(true);
+
+    // Allowed canonical vault paths
+    expect(isExcludedPath("00-Inbox/new-idea.md", prefixes)).toBe(false);
+    expect(isExcludedPath("30-Knowledge/Dev/tailscale.md", prefixes)).toBe(false);
+    expect(isExcludedPath("60-Canvases/Knowledge Tree.canvas", prefixes)).toBe(false);
+    expect(
+      isExcludedPath("_system/_conflicts/note.2026-12-06T12-00-00Z.agent.conflict.md", prefixes)
+    ).toBe(false);
+  });
+
+  it("never pushes local edits or applies remote deltas for excluded vault-only paths", async () => {
+    const h = makeHarness();
+    await h.engine.start();
+    h.sockets[0].open();
+
+    await h.vault.write("Keys/api.md", "sk-secret-key-123");
+    await h.vault.write("Finance/bank.md", "account 9999");
+
+    const pushedKeys = await h.engine.pushLocalUpsert("Keys/api.md");
+    const pushedFinance = await h.engine.pushLocalUpsert("Finance/bank.md");
+    expect(pushedKeys).toBe(false);
+    expect(pushedFinance).toBe(false);
+
+    const pushFrames = h.sockets[0]
+      .sentFrames()
+      .filter((f) => f.type === "push");
+    expect(pushFrames).toHaveLength(0);
+
+    // Also block remote writes attempting to write into Keys/
+    const applied = await h.engine.applyRemoteChange({
+      seq: 50,
+      op: "upsert",
+      rel_path: "Keys/injected.md",
+      content: "should-never-land",
+      actor: "web",
+    });
+    expect(applied).toBe(false);
+    expect(await h.vault.exists("Keys/injected.md")).toBe(false);
+
+    h.engine.stop();
+  });
+});
+
+describe("SHA-256 echo-loop prevention", () => {
+  it("never echoes back a remote delta write as a local push, even after TTL expires", async () => {
+    const h = makeHarness();
+    await h.engine.start();
+    const sock = h.sockets[0];
+    sock.open();
+
+    const remoteBody = "# Tailscale Mesh\nSynced from VPS.";
+    const remoteSha = await sha256Hex(remoteBody);
+
+    // 1. Server sends live delta
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "delta",
+        seq: 42,
+        op: "upsert",
+        rel_path: "30-Knowledge/Dev/tailscale.md",
+        content_sha256: remoteSha,
+        content: remoteBody,
+        actor: "human:iphone",
+      })
+    );
+
+    expect(await h.vault.read("30-Knowledge/Dev/tailscale.md")).toBe(remoteBody);
+    expect(h.engine.getLastSyncSeq()).toBe(42);
+    expect(h.engine.getKnownHash("30-Knowledge/Dev/tailscale.md")).toBe(remoteSha);
+
+    // 2. Obsidian fires local modify event immediately for the remote write -> MUST NOT push!
+    const immediateEcho = await h.engine.pushLocalUpsert(
+      "30-Knowledge/Dev/tailscale.md"
+    );
+    expect(immediateEcho).toBe(false);
+
+    // 3. Even after echo TTL expires, identical SHA-256 in knownHashes MUST still prevent push!
+    await new Promise((r) => setTimeout(r, 120));
+    const lateEcho = await h.engine.pushLocalUpsert(
+      "30-Knowledge/Dev/tailscale.md"
+    );
+    expect(lateEcho).toBe(false);
+
+    expect(sock.sentFrames().filter((f) => f.type === "push")).toHaveLength(0);
+
+    // 4. Incoming remote delta with identical SHA-256 MUST NOT rewrite disk (zero FS churn)
+    const writesBefore = h.vault.writeCalls;
+    const rewrote = await h.engine.applyRemoteChange({
+      seq: 43,
+      op: "upsert",
+      rel_path: "30-Knowledge/Dev/tailscale.md",
+      content_sha256: remoteSha,
+      content: remoteBody,
+      actor: "human:iphone",
+    });
+    expect(rewrote).toBe(false);
+    expect(h.vault.writeCalls).toBe(writesBefore);
+
+    // 5. Genuine user edit with new content DOES push with accurate base_sha256
+    const editedBody = remoteBody + "\nAdded locally on Mac.";
+    const editedSha = await sha256Hex(editedBody);
+    await h.vault.write("30-Knowledge/Dev/tailscale.md", editedBody);
+
+    const didPush = await h.engine.pushLocalUpsert(
+      "30-Knowledge/Dev/tailscale.md"
+    );
+    expect(didPush).toBe(true);
+
+    const pushFrames = sock.sentFrames().filter((f) => f.type === "push");
+    expect(pushFrames).toHaveLength(1);
+    expect(pushFrames[0]).toMatchObject({
+      type: "push",
+      rel_path: "30-Knowledge/Dev/tailscale.md",
+      base_sha256: remoteSha,
+      content_sha256: editedSha,
+      content: editedBody,
+      device: "macbook-test",
+    });
+
+    h.engine.stop();
+  });
+});
+
+describe("Offline sync_seq cursor progression & mobile wake-up catch-up", () => {
+  it("applies missed upsert, rename, and delete operations in seq order and persists cursor", async () => {
+    const initialBody = "Original inbox draft";
+    const initialSha = await sha256Hex(initialBody);
+    const updatedBody = "Updated evergreen note";
+    const updatedSha = await sha256Hex(updatedBody);
+
+    const h = makeHarness({
+      initialState: {
+        lastSyncSeq: 10,
+        knownHashes: {
+          "00-Inbox/draft.md": initialSha,
+          "00-Inbox/obsolete.md": "deadbeef",
+        },
+      },
+      changesResponse: {
+        latest_seq: 14,
+        changes: [
+          // Duplicate older seq should be skipped
+          {
+            seq: 9,
+            op: "upsert",
+            rel_path: "00-Inbox/stale.md",
+            content: "should be ignored",
+            actor: "web",
+          },
+          // Out-of-order array should still be applied sorted by seq
+          {
+            seq: 13,
+            op: "delete",
+            rel_path: "00-Inbox/obsolete.md",
+            actor: "human:iphone",
+          },
+          {
+            seq: 11,
+            op: "rename",
+            old_path: "00-Inbox/draft.md",
+            rel_path: "30-Knowledge/Dev/draft.md",
+            content_sha256: initialSha,
+            actor: "jev",
+          },
+          {
+            seq: 12,
+            op: "upsert",
+            rel_path: "30-Knowledge/Dev/new-note.md",
+            content_sha256: updatedSha,
+            // No inline content -> must fetch from GET /sync/file
+            actor: "agent:hermes",
+          },
+        ],
+      },
+      remoteFiles: {
+        "30-Knowledge/Dev/new-note.md": updatedBody,
+      },
+    });
+
+    // Seed local files that existed prior to offline period
+    await h.vault.write("00-Inbox/draft.md", initialBody);
+    await h.vault.write("00-Inbox/obsolete.md", "delete me");
+
+    await h.engine.catchUp();
+
+    expect(h.engine.getLastSyncSeq()).toBe(14);
+    expect(await h.vault.exists("00-Inbox/stale.md")).toBe(false);
+    expect(await h.vault.exists("00-Inbox/draft.md")).toBe(false);
+    expect(await h.vault.read("30-Knowledge/Dev/draft.md")).toBe(initialBody);
+    expect(await h.vault.read("30-Knowledge/Dev/new-note.md")).toBe(updatedBody);
+    expect(await h.vault.exists("00-Inbox/obsolete.md")).toBe(false);
+
+    // Verify persisted state progressed cleanly to #14
+    const lastSaved = h.persistedSnapshots[h.persistedSnapshots.length - 1];
+    expect(lastSaved.lastSyncSeq).toBe(14);
+    expect(lastSaved.knownHashes["30-Knowledge/Dev/draft.md"]).toBe(initialSha);
+    expect(lastSaved.knownHashes["30-Knowledge/Dev/new-note.md"]).toBe(updatedSha);
+    expect(lastSaved.knownHashes["00-Inbox/obsolete.md"]).toBeUndefined();
+
+    h.engine.stop();
+  });
+
+  it("queues local edits while offline and flushes them when WebSocket reconnects", async () => {
+    const h = makeHarness();
+    await h.vault.write("00-Inbox/offline-note.md", "Written on airplane mode");
+
+    // Socket not open yet -> queued offline
+    const pushedOffline = await h.engine.pushLocalUpsert(
+      "00-Inbox/offline-note.md"
+    );
+    expect(pushedOffline).toBe(false);
+
+    // Connect and open WebSocket -> auth frame + catchUp + flushOfflineQueue
+    await h.engine.start();
+    h.sockets[0].open();
+
+    // Allow microtasks/promises from onopen catchUp().then(flushOfflineQueue) to complete
+    await new Promise((r) => setTimeout(r, 20));
+
+    const frames = h.sockets[0].sentFrames();
+    expect(frames.some((f) => f.type === "auth")).toBe(true);
+    const pushes = frames.filter((f) => f.type === "push");
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].rel_path).toBe("00-Inbox/offline-note.md");
+
+    h.engine.stop();
+  });
+});
+
+describe("Conflict fork notification handling", () => {
+  it("notifies user, updates conflict count, and triggers catch-up on ack with conflict_fork_path", async () => {
+    const winnerBody = "# Winner revision from Mac";
+    const winnerSha = await sha256Hex(winnerBody);
+    const forkPath =
+      "_system/_conflicts/idea.2026-12-06T12-30-00Z.human-iphone.conflict.md";
+    const forkBody = "# Losing revision from iPhone";
+
+    const h = makeHarness({
+      health: {
+        status: "ok",
+        sync_seq: 101,
+        triage_count: 0,
+        proposal_count: 0,
+        conflict_count: 1,
+      },
+      changesResponse: {
+        latest_seq: 101,
+        changes: [
+          {
+            seq: 101,
+            op: "upsert",
+            rel_path: forkPath,
+            content: forkBody,
+            actor: "human:iphone",
+          },
+        ],
+      },
+    });
+
+    await h.engine.start();
+    const sock = h.sockets[0];
+    sock.open();
+
+    // Local device edits and pushes
+    await h.vault.write("00-Inbox/idea.md", forkBody);
+    await h.engine.pushLocalUpsert("00-Inbox/idea.md");
+    const pushFrame = sock
+      .sentFrames()
+      .find((f) => f.type === "push") as Record<string, string>;
+    expect(pushFrame).toBeDefined();
+
+    // Server detects base_sha256 collision and returns ack with conflict_fork_path
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "ack",
+        request_id: pushFrame.request_id,
+        seq: 100,
+        rel_path: "00-Inbox/idea.md",
+        content_sha256: winnerSha,
+        conflict_fork_path: forkPath,
+      })
+    );
+
+    // Allow catch-up triggered by conflict ack to finish
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(h.conflicts).toEqual([
+      { relPath: "00-Inbox/idea.md", forkPath },
+    ]);
+    expect(
+      h.notifications.some(
+        (m) => m.includes("00-Inbox/idea.md") && m.includes(forkPath)
+      )
+    ).toBe(true);
+    expect(h.engine.getStatus().conflictCount).toBe(1);
+    expect(await h.vault.read(forkPath)).toBe(forkBody);
+    expect(h.engine.getLastSyncSeq()).toBe(101);
+
+    h.engine.stop();
+  });
+});
+
+describe("Debounced vault events, live alert badges & REST API client", () => {
+  it("coalesces rapid onVaultModify bursts into a single push frame", async () => {
+    const h = makeHarness();
+    await h.engine.start();
+    const sock = h.sockets[0];
+    sock.open();
+
+    await h.vault.write("00-Inbox/burst.md", "v1");
+    h.engine.onVaultModify("00-Inbox/burst.md");
+    await h.vault.write("00-Inbox/burst.md", "v2");
+    h.engine.onVaultModify("00-Inbox/burst.md");
+    await h.vault.write("00-Inbox/burst.md", "v3-final");
+    h.engine.onVaultModify("00-Inbox/burst.md");
+
+    // Wait slightly longer than debounceMs (10ms in test harness)
+    await new Promise((r) => setTimeout(r, 35));
+
+    const pushes = sock.sentFrames().filter((f) => f.type === "push");
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].content).toBe("v3-final");
+
+    h.engine.stop();
+  });
+
+  it("updates triage/proposal/conflict status counts from live WS alert frames", async () => {
+    const h = makeHarness();
+    await h.engine.start();
+    h.sockets[0].open();
+
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "alert",
+        kind: "triage",
+        message: "1 new note queued for Jev triage",
+        triage_count: 2,
+        proposal_count: 1,
+        conflict_count: 0,
+      })
+    );
+
+    const status = h.engine.getStatus();
+    expect(status.triageCount).toBe(2);
+    expect(status.proposalCount).toBe(1);
+    expect(formatStatusBarText(status)).toContain("2 Triage · 1 Proposal");
+    expect(
+      h.notifications.some((n) => n.includes("1 new note queued for Jev triage"))
+    ).toBe(true);
+
+    h.engine.stop();
+  });
+
+  it("sends Bearer auth headers on Jev classify, triage, proposals, conflicts, and tree rebuild API calls", async () => {
+    const calls: HttpRequestOptions[] = [];
+    const api = new BrainApiClient(
+      () => makeSettings(),
+      async (req): Promise<HttpResponse> => {
+        calls.push(req);
+        if (req.url.includes("/api/plugin/jev/classify/")) {
+          const body = {
+            note_id: "019b-test",
+            suggested_path: "engineering/infra",
+            confidence: 0.91,
+            sensitive_prob: 0.01,
+            public_prob: 0.4,
+            auto_filed: true,
+            top_candidates: [
+              { label: "engineering/infra", probability: 0.91 },
+              { label: "engineering/backend", probability: 0.06 },
+              { label: "skills/engineering", probability: 0.03 },
+            ],
+          };
+          return { status: 200, text: JSON.stringify(body), json: body };
+        }
+        return { status: 200, text: JSON.stringify({ ok: true }), json: { ok: true } };
+      }
+    );
+
+    const classified = await api.classifyNote("019b-test", "00-Inbox/test.md");
+    expect(classified.suggested_path).toBe("engineering/infra");
+    expect(classified.top_candidates).toHaveLength(3);
+
+    await api.decideTriage(7, "override", "engineering/backend", false);
+    await api.decideProposal("prop-1", "approve");
+    await api.resolveConflict(3, "keep_main");
+    await api.rebuildTreeCanvases();
+
+    expect(calls).toHaveLength(5);
+    for (const call of calls) {
+      expect(call.headers?.["Authorization"]).toBe("Bearer test-companion-token");
+    }
+    expect(calls[0].url).toContain("/api/plugin/jev/classify/019b-test");
+    expect(calls[1].url).toContain("/api/plugin/triage/7/decide");
+    expect(calls[2].url).toContain("/api/plugin/proposals/prop-1/decide");
+    expect(calls[3].url).toContain("/api/plugin/conflicts/3/resolve");
+    expect(calls[4].url).toContain("/api/plugin/tree/rebuild");
+  });
+});
+

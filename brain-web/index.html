@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Living Brain — Obsidian Knowledge Portal</title>
+    <meta
+      name="description"
+      content="Living Brain digital garden, knowledge tree, interactive graph, and owner studio powered by braind."
+    />
+    <meta name="theme-color" content="#FAF9F6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0D0E11" media="(prefers-color-scheme: dark)" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('brain-theme');
+          var dark =
+            saved === 'dark' ||
+            (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+          else document.documentElement.setAttribute('data-theme', 'light');
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <!-- SSR_NOTE_SLOT -->
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "brain-companion",
+  "version": "0.1.0",
+  "description": "Unified mobile-compatible Obsidian sync and Jev/Agent control plane plugin for braind",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "obsidian",
+    "sync",
+    "jev",
+    "knowledge-tree",
+    "agent-memory"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.25.1",
+    "obsidian": "^1.8.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}

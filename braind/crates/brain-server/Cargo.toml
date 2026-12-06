@@ -1,0 +1,50 @@
+[package]
+name = "brain-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "brain_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "braind"
+path = "src/main.rs"
+
+[dependencies]
+brain-core = { path = "../brain-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+reqwest.workspace = true
+
+axum = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+rust-embed = "8"
+mime_guess = "2"
+notify = "7"
+hmac = "0.12"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+tokio-tungstenite = "0.26"

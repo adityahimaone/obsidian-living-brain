@@ -1,0 +1,29 @@
+[Unit]
+Description=Obsidian Living Brain Offsite Backup (Git Push + SQLite .backup + Restic)
+After=network-online.target braind.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=brain
+Group=brain
+
+EnvironmentFile=-/etc/braind/backup.env
+ExecStart=/usr/local/bin/brain-backup-offsite.sh
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/brain /var/backups/brain /tmp
+ReadOnlyPaths=/var/lib/brain /etc/braind
+MemoryHigh=128M
+MemoryMax=256M
+TimeoutStartSec=10m
+Nice=15
+IOSchedulingClass=idle
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=brain-backup

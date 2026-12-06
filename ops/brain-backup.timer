@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Obsidian Living Brain Offsite Backup Hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=brain-backup.service
+
+[Install]
+WantedBy=timers.target

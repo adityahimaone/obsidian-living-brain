@@ -1,0 +1,883 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{
+    Json,
+    extract::{
+        Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+
+use brain_core::{
+    Actor, SecurityZone, WriteRequest,
+    domain::zone::ZoneGatekeeper,
+    sync_store::sha256_hex,
+    tree::project_canvases_to_vault,
+};
+
+use crate::auth::{authenticate_bearer, authenticate_raw_token};
+use crate::state::{AppState, WsBroadcastFrame};
+use crate::web::api::{
+    execute_conflict_resolution, execute_jev_classify, execute_proposal_decision,
+    execute_triage_decision, format_conflicts, format_proposals, format_triage_items,
+};
+
+// --- WebSocket Wire Frames ---
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientWsFrame {
+    Auth {
+        token: String,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        since: Option<i64>,
+    },
+    Push {
+        #[serde(default)]
+        request_id: Option<String>,
+        rel_path: String,
+        #[serde(default)]
+        base_sha256: Option<String>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        content_sha256: Option<String>,
+        content: String,
+        #[serde(default)]
+        device: Option<String>,
+    },
+    Delete {
+        #[serde(default)]
+        request_id: Option<String>,
+        rel_path: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        base_sha256: Option<String>,
+        #[serde(default)]
+        device: Option<String>,
+    },
+    Rename {
+        #[serde(default)]
+        request_id: Option<String>,
+        old_path: String,
+        rel_path: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        base_sha256: Option<String>,
+        #[serde(default)]
+        device: Option<String>,
+    },
+    Ping,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerWsFrame {
+    Delta {
+        seq: i64,
+        op: String,
+        rel_path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        old_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        actor: String,
+    },
+    Ack {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        seq: i64,
+        rel_path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_fork_path: Option<String>,
+    },
+    Alert {
+        kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        triage_count: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proposal_count: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict_count: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fork_path: Option<String>,
+    },
+    Pong,
+    Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+pub struct WsSyncQuery {
+    pub device: Option<String>,
+    pub since: Option<i64>,
+    pub token: Option<String>,
+}
+
+/// Tailnet Native WebSocket Sync endpoint: `GET /sync/ws?device=<name>&since=<seq>[&token=<token>]`.
+/// Accepts Bearer auth via `Authorization` header, `?token=` query param, OR initial `{type:"auth"}` WS frame.
+pub async fn get_sync_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<WsSyncQuery>,
+) -> Response {
+    let has_header_or_query_token = headers.contains_key(axum::http::header::AUTHORIZATION)
+        || q.token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
+
+    let pre_authed = if has_header_or_query_token {
+        match authenticate_bearer(&state, &headers, q.token.as_deref()) {
+            Ok(_) => true,
+            Err(err_resp) => return err_resp.into_response(),
+        }
+    } else {
+        false
+    };
+
+    let device = q
+        .device
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| "obsidian-device".to_string());
+    let since = q.since.unwrap_or(0);
+
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, device, since, pre_authed))
+        .into_response()
+}
+
+async fn send_frame(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    frame: &ServerWsFrame,
+) -> Result<(), ()> {
+    let Ok(txt) = serde_json::to_string(frame) else {
+        return Err(());
+    };
+    sender.send(Message::Text(txt.into())).await.map_err(|_| ())
+}
+
+async fn send_catchup_deltas(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+    since: i64,
+) -> Result<i64, ()> {
+    let changes = state
+        .db
+        .get_sync_changes_since(since, 2000)
+        .unwrap_or_default();
+    let mut highest = since;
+    for ch in changes {
+        if ZoneGatekeeper::is_vault_only_path(&ch.rel_path) {
+            continue;
+        }
+        let content = if ch.op == "upsert" || ch.op == "rename" {
+            state.store.read_raw_file(&ch.rel_path).ok()
+        } else {
+            None
+        };
+        let frame = ServerWsFrame::Delta {
+            seq: ch.seq,
+            op: ch.op,
+            rel_path: ch.rel_path,
+            old_path: ch.old_path,
+            content_sha256: ch.content_sha256,
+            content,
+            actor: ch.actor,
+        };
+        send_frame(sender, &frame).await?;
+        if ch.seq > highest {
+            highest = ch.seq;
+        }
+    }
+    Ok(highest)
+}
+
+async fn send_initial_status_alert(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+) -> Result<(), ()> {
+    if let Ok(stats) = state.db.get_dashboard_stats() {
+        let frame = ServerWsFrame::Alert {
+            kind: "status".to_string(),
+            message: None,
+            triage_count: Some(stats.pending_triage),
+            proposal_count: Some(stats.open_proposals),
+            conflict_count: Some(stats.unresolved_conflicts),
+            fork_path: None,
+        };
+        send_frame(sender, &frame).await?;
+    }
+    Ok(())
+}
+
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    mut device: String,
+    initial_since: i64,
+    pre_authed: bool,
+) {
+    let (mut ws_tx_sink, mut ws_rx) = socket.split();
+    let mut bcast_rx = state.ws_tx.subscribe();
+    let mut authed = pre_authed;
+    let mut last_sent_seq: i64;
+
+    if authed {
+        match send_catchup_deltas(&mut ws_tx_sink, &state, initial_since).await {
+            Ok(h) => last_sent_seq = h,
+            Err(_) => return,
+        }
+        if send_initial_status_alert(&mut ws_tx_sink, &state)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    } else {
+        // Mobile clients without custom WS headers authenticate via the first `{type:"auth"}` frame.
+        let auth_wait = tokio::time::timeout(Duration::from_secs(10), ws_rx.next()).await;
+        let Ok(Some(Ok(Message::Text(txt)))) = auth_wait else {
+            let _ = send_frame(
+                &mut ws_tx_sink,
+                &ServerWsFrame::Error {
+                    request_id: None,
+                    message: "authentication required".to_string(),
+                },
+            )
+            .await;
+            return;
+        };
+        match serde_json::from_str::<ClientWsFrame>(&txt) {
+            Ok(ClientWsFrame::Auth {
+                token,
+                device: auth_dev,
+                since: auth_since,
+            }) => {
+                if authenticate_raw_token(&state, &token).is_err() {
+                    let _ = send_frame(
+                        &mut ws_tx_sink,
+                        &ServerWsFrame::Error {
+                            request_id: None,
+                            message: "invalid bearer token".to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                authed = true;
+                if let Some(d) = auth_dev.filter(|s| !s.trim().is_empty()) {
+                    device = d;
+                }
+                let start_since = auth_since.unwrap_or(initial_since);
+                match send_catchup_deltas(&mut ws_tx_sink, &state, start_since).await {
+                    Ok(h) => last_sent_seq = h,
+                    Err(_) => return,
+                }
+                if send_initial_status_alert(&mut ws_tx_sink, &state)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            _ => {
+                let _ = send_frame(
+                    &mut ws_tx_sink,
+                    &ServerWsFrame::Error {
+                        request_id: None,
+                        message: "expected auth frame".to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    if !authed {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let parsed = serde_json::from_str::<ClientWsFrame>(&txt);
+                        match parsed {
+                            Ok(ClientWsFrame::Auth { device: auth_dev, since: auth_since, .. }) => {
+                                if let Some(d) = auth_dev.filter(|s| !s.trim().is_empty()) {
+                                    device = d;
+                                }
+                                if let Some(s) = auth_since
+                                    && s < last_sent_seq
+                                {
+                                    // Already caught up past `s`
+                                } else if let Some(s) = auth_since
+                                    && let Ok(h) = send_catchup_deltas(&mut ws_tx_sink, &state, s).await
+                                {
+                                    last_sent_seq = last_sent_seq.max(h);
+                                }
+                            }
+                            Ok(ClientWsFrame::Ping) => {
+                                if send_frame(&mut ws_tx_sink, &ServerWsFrame::Pong).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientWsFrame::Push {
+                                request_id,
+                                rel_path,
+                                base_sha256,
+                                content,
+                                device: frame_dev,
+                                ..
+                            }) => {
+                                let eff_dev = frame_dev
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| device.clone());
+                                if ZoneGatekeeper::is_vault_only_path(&rel_path) {
+                                    let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Error {
+                                        request_id,
+                                        message: format!("vault-only path blocked: {rel_path}"),
+                                    }).await;
+                                    continue;
+                                }
+                                let actor = Actor::Human(eff_dev.clone());
+                                match state.store.write_note_atomic(WriteRequest {
+                                    rel_path: rel_path.clone(),
+                                    content: content.clone(),
+                                    base_sha256,
+                                    actor: actor.clone(),
+                                    ensure_id: true,
+                                }) {
+                                    Ok(out) => {
+                                        let ack = ServerWsFrame::Ack {
+                                            request_id,
+                                            seq: out.sync_seq,
+                                            rel_path: out.rel_path.clone(),
+                                            content_sha256: Some(out.content_sha256.clone()),
+                                            conflict_fork_path: out.conflict_fork_path.clone(),
+                                        };
+                                        if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
+                                            break;
+                                        }
+                                        if !out.was_noop {
+                                            let saved = state.store.read_raw_file(&out.rel_path).ok();
+                                            let zone = out
+                                                .zone_eval
+                                                .as_ref()
+                                                .map(|z| z.zone)
+                                                .unwrap_or(SecurityZone::Private);
+                                            state.notify_note_upsert(
+                                                &out.rel_path,
+                                                &out.content_sha256,
+                                                saved,
+                                                out.sync_seq,
+                                                &actor,
+                                                out.note_id.as_deref(),
+                                                zone,
+                                                Some(eff_dev),
+                                                out.conflict_fork_path.as_deref(),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Error {
+                                            request_id,
+                                            message: err.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientWsFrame::Delete {
+                                request_id,
+                                rel_path,
+                                device: frame_dev,
+                                ..
+                            }) => {
+                                let eff_dev = frame_dev
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| device.clone());
+                                let actor = Actor::Human(eff_dev.clone());
+                                match state.store.delete_note(&rel_path, &actor) {
+                                    Ok(Some(seq)) => {
+                                        let ack = ServerWsFrame::Ack {
+                                            request_id,
+                                            seq,
+                                            rel_path: rel_path.clone(),
+                                            content_sha256: None,
+                                            conflict_fork_path: None,
+                                        };
+                                        if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
+                                            break;
+                                        }
+                                        state.notify_note_delete(&rel_path, seq, &actor, Some(eff_dev));
+                                    }
+                                    Ok(None) => {
+                                        let seq = state.db.latest_sync_seq().unwrap_or(0);
+                                        let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Ack {
+                                            request_id,
+                                            seq,
+                                            rel_path,
+                                            content_sha256: None,
+                                            conflict_fork_path: None,
+                                        }).await;
+                                    }
+                                    Err(err) => {
+                                        let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Error {
+                                            request_id,
+                                            message: err.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientWsFrame::Rename {
+                                request_id,
+                                old_path,
+                                rel_path,
+                                device: frame_dev,
+                                ..
+                            }) => {
+                                let eff_dev = frame_dev
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| device.clone());
+                                let actor = Actor::Human(eff_dev.clone());
+                                match state.store.rename_note(&old_path, &rel_path, &actor) {
+                                    Ok(seq) => {
+                                        let sha = state
+                                            .store
+                                            .read_raw_file(&rel_path)
+                                            .ok()
+                                            .map(|c| sha256_hex(c.as_bytes()));
+                                        let ack = ServerWsFrame::Ack {
+                                            request_id,
+                                            seq,
+                                            rel_path: rel_path.clone(),
+                                            content_sha256: sha,
+                                            conflict_fork_path: None,
+                                        };
+                                        if send_frame(&mut ws_tx_sink, &ack).await.is_err() {
+                                            break;
+                                        }
+                                        state.notify_note_rename(&old_path, &rel_path, seq, &actor, Some(eff_dev));
+                                    }
+                                    Err(err) => {
+                                        let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Error {
+                                            request_id,
+                                            message: err.to_string(),
+                                        }).await;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = send_frame(&mut ws_tx_sink, &ServerWsFrame::Error {
+                                    request_id: None,
+                                    message: format!("malformed WS frame: {err}"),
+                                }).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx_sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            bcast = bcast_rx.recv() => {
+                match bcast {
+                    Ok(WsBroadcastFrame::Delta {
+                        seq,
+                        op,
+                        rel_path,
+                        old_path,
+                        content_sha256,
+                        content,
+                        actor,
+                        origin_device,
+                    }) => {
+                        if origin_device.as_deref() == Some(device.as_str()) {
+                            continue;
+                        }
+                        if ZoneGatekeeper::is_vault_only_path(&rel_path) {
+                            continue;
+                        }
+                        let frame = ServerWsFrame::Delta {
+                            seq,
+                            op,
+                            rel_path,
+                            old_path,
+                            content_sha256,
+                            content,
+                            actor,
+                        };
+                        if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = last_sent_seq.max(seq);
+                    }
+                    Ok(WsBroadcastFrame::Alert {
+                        kind,
+                        message,
+                        triage_count,
+                        proposal_count,
+                        conflict_count,
+                        fork_path,
+                    }) => {
+                        let frame = ServerWsFrame::Alert {
+                            kind,
+                            message,
+                            triage_count,
+                            proposal_count,
+                            conflict_count,
+                            fork_path,
+                        };
+                        if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(h) = send_catchup_deltas(&mut ws_tx_sink, &state, last_sent_seq).await {
+                            last_sent_seq = last_sent_seq.max(h);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+// --- Tailnet HTTP Sync Catch-Up & File Fetch ---
+
+#[derive(Deserialize)]
+pub struct ChangesQuery {
+    pub since: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+pub async fn get_sync_changes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ChangesQuery>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let since = q.since.unwrap_or(0);
+    let limit = q.limit.unwrap_or(1000).clamp(1, 5000);
+    let latest_seq = state.db.latest_sync_seq().unwrap_or(0);
+
+    match state.db.get_sync_changes_since(since, limit) {
+        Ok(entries) => {
+            let changes: Vec<serde_json::Value> = entries
+                .into_iter()
+                .filter(|e| !ZoneGatekeeper::is_vault_only_path(&e.rel_path))
+                .map(|e| {
+                    let content = if e.op == "upsert" || e.op == "rename" {
+                        state.store.read_raw_file(&e.rel_path).ok()
+                    } else {
+                        None
+                    };
+                    serde_json::json!({
+                        "seq": e.seq,
+                        "op": e.op,
+                        "rel_path": e.rel_path,
+                        "old_path": e.old_path,
+                        "content_sha256": e.content_sha256,
+                        "content": content,
+                        "actor": e.actor,
+                        "created_at": e.created_at,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({
+                "latest_seq": latest_seq,
+                "changes": changes,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SyncFileQuery {
+    pub path: String,
+}
+
+pub async fn get_sync_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<SyncFileQuery>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    if ZoneGatekeeper::is_vault_only_path(&q.path) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Not found"})),
+        )
+            .into_response();
+    }
+    match state.store.read_raw_file(&q.path) {
+        Ok(content) => {
+            let content_sha256 = sha256_hex(content.as_bytes());
+            let sync_seq = state.db.latest_sync_seq().unwrap_or(0);
+            Json(serde_json::json!({
+                "rel_path": q.path,
+                "content": content,
+                "content_sha256": content_sha256,
+                "sync_seq": sync_seq,
+            }))
+            .into_response()
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Not found"})),
+        )
+            .into_response(),
+    }
+}
+
+// --- Tailnet Companion Control Plane (`/api/plugin/*` + `/api/health`) ---
+
+pub async fn tailnet_get_health(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let stats = state.db.get_dashboard_stats().ok();
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "sync_seq": stats.as_ref().map(|s| s.latest_sync_seq).unwrap_or(0),
+        "triage_count": stats.as_ref().map(|s| s.pending_triage).unwrap_or(0),
+        "proposal_count": stats.as_ref().map(|s| s.open_proposals).unwrap_or(0),
+        "conflict_count": stats.as_ref().map(|s| s.unresolved_conflicts).unwrap_or(0),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct PluginClassifyBody {
+    #[serde(default)]
+    pub rel_path: Option<String>,
+}
+
+pub async fn plugin_post_jev_classify(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<PluginClassifyBody>>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let fallback_rel = body.and_then(|Json(b)| b.rel_path);
+    execute_jev_classify(&state, &id, fallback_rel.as_deref()).await
+}
+
+pub async fn plugin_get_triage(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    match state.db.list_triage_items(Some("PENDING")) {
+        Ok(items) => Json(serde_json::json!({
+            "items": format_triage_items(&state, items)
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PluginTriageDecideBody {
+    pub action: String,
+    #[serde(default)]
+    pub tree_path: Option<String>,
+    #[serde(default)]
+    pub lock: Option<bool>,
+}
+
+pub async fn plugin_post_triage_decide(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<PluginTriageDecideBody>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    execute_triage_decision(
+        &state,
+        id,
+        &body.action,
+        body.tree_path.as_deref(),
+        body.lock.unwrap_or(false),
+    )
+}
+
+pub async fn plugin_get_proposals(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    match state.db.list_staged_proposals(Some("OPEN")) {
+        Ok(items) => Json(serde_json::json!({
+            "proposals": format_proposals(items)
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PluginProposalDecideBody {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+}
+
+pub async fn plugin_post_proposal_decide(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PluginProposalDecideBody>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let decision = body
+        .action
+        .as_deref()
+        .or(body.decision.as_deref())
+        .unwrap_or("");
+    execute_proposal_decision(&state, &id, decision)
+}
+
+pub async fn plugin_get_conflicts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    match state.db.list_conflict_forks(true) {
+        Ok(items) => Json(serde_json::json!({
+            "conflicts": format_conflicts(&state, items)
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PluginConflictResolveBody {
+    pub resolution: String,
+    #[serde(default)]
+    pub merged_content: Option<String>,
+}
+
+pub async fn plugin_post_conflict_resolve(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<PluginConflictResolveBody>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    execute_conflict_resolution(&state, id, &body.resolution, body.merged_content.as_deref())
+}
+
+pub async fn plugin_post_tree_rebuild(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let taxonomy = state.taxonomy_snapshot();
+    match project_canvases_to_vault(&state.store, &taxonomy) {
+        Ok(written) => {
+            let seq = state.db.latest_sync_seq().unwrap_or(0);
+            for path in &written {
+                if let Ok(content) = state.store.read_raw_file(path) {
+                    let sha = sha256_hex(content.as_bytes());
+                    state.broadcast_delta(
+                        seq,
+                        "upsert",
+                        path,
+                        None,
+                        Some(sha),
+                        Some(content),
+                        &Actor::Jev.as_tag(),
+                        None,
+                    );
+                }
+            }
+            if !written.is_empty() {
+                let _ = state
+                    .git_tx
+                    .send((Actor::Jev, format!("rebuild {} tree canvases", written.len())));
+            }
+            state.broadcast_alert(
+                "tree_updated",
+                Some(format!("Rebuilt {} knowledge tree canvases", written.len())),
+                None,
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "canvases_written": written,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}

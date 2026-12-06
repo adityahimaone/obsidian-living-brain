@@ -1,0 +1,824 @@
+import type {
+  AuthSession,
+  BrainSseEvent,
+  CanvasSummary,
+  ConflictFork,
+  GraphResponse,
+  JsonCanvasDocument,
+  KnowledgeTreeNode,
+  KnowledgeTreeResponse,
+  NoteDetail,
+  NoteSummary,
+  SearchHit,
+  StagedProposal,
+  StudioActivityResponse,
+  TriageItem,
+} from '@/types/brain';
+import { slugify } from './format';
+
+export const IS_DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
+
+let demoOwnerFlag = false;
+
+export class ApiError extends Error {
+  status: number;
+  data: unknown;
+  constructor(status: number, message: string, data?: unknown) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      Accept: 'application/json',
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as Record<string, unknown>;
+      if (rec.error != null) msg = String(rec.error);
+      else if (rec.message != null) msg = String(rec.message);
+    }
+    throw new ApiError(res.status, msg, parsed);
+  }
+  return parsed as T;
+}
+
+function asArray<T>(input: unknown, ...keys: string[]): T[] {
+  if (Array.isArray(input)) return input as T[];
+  if (input && typeof input === 'object') {
+    const rec = input as Record<string, unknown>;
+    for (const k of keys) {
+      if (Array.isArray(rec[k])) return rec[k] as T[];
+    }
+  }
+  return [];
+}
+
+function normalizeNoteSummary(raw: Record<string, unknown>): NoteSummary {
+  const fm =
+    raw.frontmatter && typeof raw.frontmatter === 'object'
+      ? (raw.frontmatter as Record<string, unknown>)
+      : {};
+  const tagsRaw = raw.tags ?? fm.tags;
+  const tags = Array.isArray(tagsRaw)
+    ? tagsRaw.map(String)
+    : typeof tagsRaw === 'string'
+      ? tagsRaw.split(/[,\s]+/).filter(Boolean)
+      : [];
+  const facetsRaw = raw.tree_facets ?? fm.tree_facets;
+  const tree_facets = Array.isArray(facetsRaw) ? facetsRaw.map(String) : [];
+
+  return {
+    id: String(raw.id ?? raw.slug ?? ''),
+    slug: String(raw.slug ?? slugify(String(raw.title ?? raw.rel_path ?? ''))),
+    rel_path: String(raw.rel_path ?? raw.path ?? ''),
+    title: String(raw.title ?? raw.slug ?? 'Untitled'),
+    security_zone: (raw.security_zone ?? raw.zone ?? fm.zone) === 'public' ? 'public' : 'private',
+    tree_path: raw.tree_path != null ? String(raw.tree_path) : fm.tree_path != null ? String(fm.tree_path) : null,
+    tree_facets,
+    note_type: raw.note_type != null ? String(raw.note_type) : fm.note_type != null ? String(fm.note_type) : null,
+    maturity: typeof raw.maturity === 'number' ? raw.maturity : typeof fm.maturity === 'number' ? fm.maturity : null,
+    author_type: String(raw.author_type ?? fm.author_type ?? 'human'),
+    author_id: String(raw.author_id ?? fm.author_id ?? 'owner'),
+    content_sha256: String(raw.content_sha256 ?? raw.sha256 ?? ''),
+    word_count: Number(raw.word_count ?? 0),
+    tags,
+    created_at: String(raw.created_at ?? ''),
+    updated_at: String(raw.updated_at ?? raw.created_at ?? ''),
+    excerpt: raw.excerpt != null ? String(raw.excerpt) : raw.snippet != null ? String(raw.snippet) : undefined,
+    jev_confidence: typeof raw.jev_confidence === 'number' ? raw.jev_confidence : typeof fm.jev_confidence === 'number' ? fm.jev_confidence : null,
+    jev_locked: Boolean(raw.jev_locked ?? fm.jev_locked ?? false),
+  };
+}
+
+function normalizeNoteDetail(raw: Record<string, unknown>): NoteDetail {
+  const summary = normalizeNoteSummary(raw);
+  let frontmatter: Record<string, unknown> = {};
+  if (raw.frontmatter && typeof raw.frontmatter === 'object') {
+    frontmatter = raw.frontmatter as Record<string, unknown>;
+  } else if (typeof raw.frontmatter_json === 'string') {
+    try {
+      frontmatter = JSON.parse(raw.frontmatter_json) as Record<string, unknown>;
+    } catch {
+      frontmatter = {};
+    }
+  }
+  const headings = asArray<Record<string, unknown>>(raw.headings ?? raw.toc).map((h) => ({
+    level: Number(h.level ?? 2),
+    text: String(h.text ?? h.title ?? ''),
+    id: String(h.id ?? slugify(String(h.text ?? h.title ?? ''))),
+  }));
+  const mapLinks = (val: unknown) =>
+    asArray<Record<string, unknown>>(val).map((l) => ({
+      id: String(l.id ?? l.slug ?? ''),
+      slug: String(l.slug ?? slugify(String(l.title ?? ''))),
+      title: String(l.title ?? l.slug ?? ''),
+      rel_path: l.rel_path ? String(l.rel_path) : undefined,
+      tree_path: l.tree_path ? String(l.tree_path) : null,
+      edge_type: l.edge_type ? String(l.edge_type) : 'wikilink',
+      excerpt: l.excerpt ? String(l.excerpt) : undefined,
+    }));
+
+  return {
+    ...summary,
+    frontmatter,
+    raw_markdown: raw.raw_markdown != null ? String(raw.raw_markdown) : raw.content != null ? String(raw.content) : undefined,
+    rendered_html: String(raw.rendered_html ?? raw.html ?? ''),
+    headings,
+    backlinks: mapLinks(raw.backlinks),
+    outgoing_links: mapLinks(raw.outgoing_links ?? raw.outgoing),
+    publish: Boolean(raw.publish ?? frontmatter.publish ?? summary.security_zone === 'public'),
+    jev_classified_at: raw.jev_classified_at ? String(raw.jev_classified_at) : null,
+  };
+}
+
+function normalizeTreeNode(raw: Record<string, unknown>): KnowledgeTreeNode {
+  return {
+    id: String(raw.id ?? raw.node_path ?? raw.path ?? ''),
+    label: String(raw.label ?? raw.name ?? raw.id ?? ''),
+    color: raw.color ? String(raw.color) : undefined,
+    disk_dir: raw.disk_dir ? String(raw.disk_dir) : undefined,
+    description: raw.description ? String(raw.description) : undefined,
+    note_count: Number(raw.note_count ?? raw.count ?? 0),
+    direct_count: raw.direct_count != null ? Number(raw.direct_count) : undefined,
+    avg_maturity: typeof raw.avg_maturity === 'number' ? raw.avg_maturity : null,
+    children: asArray<Record<string, unknown>>(raw.children).map(normalizeTreeNode),
+    notes: asArray<Record<string, unknown>>(raw.notes).map((n) => ({
+      id: String(n.id ?? n.slug ?? ''),
+      slug: String(n.slug ?? ''),
+      title: String(n.title ?? n.slug ?? ''),
+      maturity: typeof n.maturity === 'number' ? n.maturity : null,
+      note_type: n.note_type ? String(n.note_type) : null,
+      security_zone: n.security_zone === 'public' || n.zone === 'public' ? 'public' : 'private',
+      author_type: n.author_type ? String(n.author_type) : undefined,
+      updated_at: n.updated_at ? String(n.updated_at) : undefined,
+      is_primary: n.is_primary !== false,
+    })),
+  };
+}
+
+function normalizeTriageItem(raw: Record<string, unknown>): TriageItem {
+  let candidatesRaw = raw.top_candidates;
+  if (!candidatesRaw && typeof raw.top_candidates_json === 'string') {
+    try {
+      candidatesRaw = JSON.parse(raw.top_candidates_json);
+    } catch {
+      candidatesRaw = [];
+    }
+  }
+  const top_candidates = asArray<Record<string, unknown>>(candidatesRaw).map((c) => ({
+    tree_path: String(c.tree_path ?? c.label ?? c.id ?? ''),
+    label: c.display_label ? String(c.display_label) : c.label ? String(c.label) : undefined,
+    probability: Number(c.probability ?? c.prob ?? c.score ?? 0),
+  }));
+  return {
+    id: Number(raw.id ?? 0),
+    note_id: String(raw.note_id ?? ''),
+    slug: String(raw.slug ?? ''),
+    title: String(raw.title ?? raw.slug ?? 'Inbox Note'),
+    rel_path: String(raw.rel_path ?? ''),
+    excerpt: raw.excerpt ? String(raw.excerpt) : undefined,
+    suggested_path: String(raw.suggested_path ?? top_candidates[0]?.tree_path ?? ''),
+    confidence: Number(raw.confidence ?? top_candidates[0]?.probability ?? 0),
+    top_candidates,
+    sensitive_prob: Number(raw.sensitive_prob ?? raw.is_sensitive_candidate ?? 0),
+    public_prob: Number(raw.public_prob ?? raw.suggest_public ?? 0),
+    maturity_score: typeof raw.maturity_score === 'number' ? raw.maturity_score : null,
+    status: (raw.status as TriageItem['status']) || 'PENDING',
+    created_at: String(raw.created_at ?? ''),
+  };
+}
+
+// Base64URL helpers for WebAuthn / Passkey
+function b64urlToBuf(b64url: string): ArrayBuffer {
+  const pad = '='.repeat((4 - (b64url.length % 4)) % 4);
+  const b64 = (b64url + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(b64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bufToB64url(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export const brainApi = {
+  async getAuthMe(): Promise<AuthSession> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.demoAuthState(demoOwnerFlag);
+    }
+    try {
+      const raw = await fetchJson<Record<string, unknown>>('/api/auth/me');
+      const isOwner = Boolean(raw.is_owner ?? raw.authenticated ?? false);
+      return {
+        authenticated: Boolean(raw.authenticated ?? isOwner),
+        is_owner: isOwner,
+        email: raw.email ? String(raw.email) : undefined,
+        auth_method: raw.auth_method ? String(raw.auth_method) : undefined,
+      };
+    } catch {
+      return { authenticated: false, is_owner: false };
+    }
+  },
+
+  async devLogin(token: string): Promise<AuthSession> {
+    if (IS_DEMO_MODE) {
+      demoOwnerFlag = true;
+      const m = await import('./demoData');
+      return m.demoAuthState(true);
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/auth/dev-login', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+    return {
+      authenticated: true,
+      is_owner: Boolean(raw.is_owner ?? true),
+      email: raw.email ? String(raw.email) : undefined,
+      auth_method: 'dev_token',
+    };
+  },
+
+  async passkeyLogin(): Promise<AuthSession> {
+    if (IS_DEMO_MODE) {
+      demoOwnerFlag = true;
+      const m = await import('./demoData');
+      return m.demoAuthState(true);
+    }
+    if (!window.PublicKeyCredential) {
+      throw new ApiError(400, 'WebAuthn Passkeys are not supported in this browser.');
+    }
+    const startResp = await fetchJson<Record<string, unknown>>('/api/auth/passkey/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const pkRaw = (startResp.publicKey ?? startResp.options ?? startResp) as Record<string, unknown>;
+    const challenge = String(pkRaw.challenge ?? '');
+    const allowCredentials = asArray<Record<string, unknown>>(pkRaw.allowCredentials).map((c) => ({
+      type: 'public-key' as const,
+      id: b64urlToBuf(String(c.id)),
+    }));
+    const credential = (await navigator.credentials.get({
+      publicKey: {
+        challenge: b64urlToBuf(challenge),
+        rpId: pkRaw.rpId ? String(pkRaw.rpId) : window.location.hostname,
+        allowCredentials: allowCredentials.length ? allowCredentials : undefined,
+        userVerification: 'preferred',
+        timeout: Number(pkRaw.timeout ?? 60_000),
+      },
+    })) as PublicKeyCredential | null;
+
+    if (!credential) {
+      throw new ApiError(400, 'Passkey prompt cancelled.');
+    }
+    const resp = credential.response as AuthenticatorAssertionResponse;
+    const finishRaw = await fetchJson<Record<string, unknown>>('/api/auth/passkey/finish', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: credential.id,
+        rawId: bufToB64url(credential.rawId),
+        type: credential.type,
+        response: {
+          authenticatorData: bufToB64url(resp.authenticatorData),
+          clientDataJSON: bufToB64url(resp.clientDataJSON),
+          signature: bufToB64url(resp.signature),
+          userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : null,
+        },
+      }),
+    });
+    return {
+      authenticated: true,
+      is_owner: Boolean(finishRaw.is_owner ?? true),
+      email: finishRaw.email ? String(finishRaw.email) : undefined,
+      auth_method: 'passkey',
+    };
+  },
+
+  async logout(): Promise<void> {
+    if (IS_DEMO_MODE) {
+      demoOwnerFlag = false;
+      return;
+    }
+    await fetchJson('/api/auth/logout', { method: 'POST' });
+  },
+
+  async listNotes(params?: { tree_path?: string; zone?: string; limit?: number }): Promise<NoteSummary[]> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      let list = m.demoNoteSummaries(demoOwnerFlag);
+      if (params?.tree_path) list = list.filter((n) => n.tree_path?.startsWith(params.tree_path!));
+      if (params?.zone) list = list.filter((n) => n.security_zone === params.zone);
+      return params?.limit ? list.slice(0, params.limit) : list;
+    }
+    const qs = new URLSearchParams();
+    if (params?.tree_path) qs.set('tree_path', params.tree_path);
+    if (params?.zone) qs.set('zone', params.zone);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs}` : '';
+    const raw = await fetchJson<unknown>(`/api/notes${suffix}`);
+    return asArray<Record<string, unknown>>(raw, 'notes', 'items', 'data').map(normalizeNoteSummary);
+  },
+
+  async getNote(slug: string): Promise<NoteDetail> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const found = m.DEMO_NOTES.find((n) => n.slug === slug);
+      if (!found || (!demoOwnerFlag && found.security_zone !== 'public')) {
+        throw new ApiError(404, 'Note not found');
+      }
+      return found;
+    }
+    const raw = await fetchJson<Record<string, unknown>>(`/api/notes/${encodeURIComponent(slug)}`);
+    return normalizeNoteDetail((raw.note as Record<string, unknown>) ?? raw);
+  },
+
+  async saveNote(
+    slug: string,
+    payload: { content: string; base_sha256: string; zone?: 'public' | 'private'; publish?: boolean },
+  ): Promise<{ note?: NoteDetail; conflict_fork_path?: string; content_sha256?: string }> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const target = m.DEMO_NOTES.find((n) => n.slug === slug);
+      if (target) {
+        target.raw_markdown = payload.content;
+        if (payload.zone) target.security_zone = payload.zone;
+        if (payload.publish != null) target.publish = payload.publish;
+        target.updated_at = new Date().toISOString();
+      }
+      return { note: target, content_sha256: target?.content_sha256 };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(`/api/notes/${encodeURIComponent(slug)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    return {
+      note: raw.note
+        ? normalizeNoteDetail(raw.note as Record<string, unknown>)
+        : raw.slug
+          ? normalizeNoteDetail(raw)
+          : undefined,
+      conflict_fork_path: raw.conflict_fork_path ? String(raw.conflict_fork_path) : undefined,
+      content_sha256: raw.content_sha256 ? String(raw.content_sha256) : undefined,
+    };
+  },
+
+  async createQuickNote(payload: { title: string; content: string; folder?: string; zone?: 'private' | 'public' }): Promise<NoteSummary> {
+    if (IS_DEMO_MODE) {
+      const slug = slugify(payload.title || 'quick-note');
+      const created: NoteDetail = {
+        id: crypto.randomUUID(),
+        slug,
+        rel_path: `00-Inbox/${slug}.md`,
+        title: payload.title,
+        security_zone: payload.zone ?? 'private',
+        publish: payload.zone === 'public',
+        tree_path: null,
+        note_type: 'log',
+        maturity: 1,
+        author_type: 'human',
+        author_id: 'aditya',
+        content_sha256: 'demo-sha',
+        word_count: payload.content.split(/\s+/).filter(Boolean).length,
+        tags: ['inbox'],
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        frontmatter: {},
+        raw_markdown: payload.content,
+        rendered_html: `<p>${payload.content}</p>`,
+        headings: [],
+        backlinks: [],
+        outgoing_links: [],
+      };
+      const m = await import('./demoData');
+      m.DEMO_NOTES.unshift(created);
+      return created;
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/notes', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: payload.title,
+        content: payload.content,
+        folder: payload.folder ?? '00-Inbox',
+        rel_path: `00-Inbox/${slugify(payload.title || 'capture')}.md`,
+        zone: payload.zone ?? 'private',
+      }),
+    });
+    return normalizeNoteSummary((raw.note as Record<string, unknown>) ?? raw);
+  },
+
+  async getTree(): Promise<KnowledgeTreeResponse> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      if (demoOwnerFlag) return m.DEMO_TREE;
+      const filterPublic = (node: KnowledgeTreeNode): KnowledgeTreeNode | null => {
+        const notes = node.notes.filter((n) => n.security_zone === 'public');
+        const children = node.children.map(filterPublic).filter(Boolean) as KnowledgeTreeNode[];
+        const count = notes.length + children.reduce((acc, c) => acc + c.note_count, 0);
+        if (count === 0) return null;
+        return { ...node, notes, children, note_count: count };
+      };
+      const roots = m.DEMO_TREE.roots.map(filterPublic).filter(Boolean) as KnowledgeTreeNode[];
+      return {
+        version: m.DEMO_TREE.version,
+        total_notes: roots.reduce((a, r) => a + r.note_count, 0),
+        roots,
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/tree');
+    const roots = asArray<Record<string, unknown>>(raw.roots ?? raw.children ?? raw).map(normalizeTreeNode);
+    const total =
+      typeof raw.total_notes === 'number'
+        ? raw.total_notes
+        : roots.reduce((acc, r) => acc + r.note_count, 0);
+    return {
+      version: typeof raw.version === 'number' ? raw.version : 1,
+      total_notes: total,
+      roots,
+    };
+  },
+
+  async getGraph(): Promise<GraphResponse> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      if (demoOwnerFlag) return m.DEMO_GRAPH;
+      const nodes = m.DEMO_GRAPH.nodes.filter((n) => n.security_zone === 'public');
+      const ids = new Set(nodes.map((n) => n.id));
+      const edges = m.DEMO_GRAPH.edges.filter((e) => ids.has(e.source) && ids.has(e.target));
+      return { nodes, edges };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/graph');
+    const nodes = asArray<Record<string, unknown>>(raw.nodes).map((n) => ({
+      id: String(n.id ?? n.slug ?? ''),
+      slug: String(n.slug ?? ''),
+      title: String(n.title ?? n.label ?? n.slug ?? ''),
+      tree_path: n.tree_path ? String(n.tree_path) : null,
+      domain: String(n.domain ?? (n.tree_path ? String(n.tree_path).split('/')[0] : 'inbox')),
+      color: n.color ? String(n.color) : undefined,
+      maturity: typeof n.maturity === 'number' ? n.maturity : null,
+      note_type: n.note_type ? String(n.note_type) : null,
+      security_zone: (n.security_zone === 'public' || n.zone === 'public' ? 'public' : 'private') as 'public' | 'private',
+      author_type: String(n.author_type ?? 'human'),
+      author_id: n.author_id ? String(n.author_id) : undefined,
+      degree: typeof n.degree === 'number' ? n.degree : undefined,
+    }));
+    const edges = asArray<Record<string, unknown>>(raw.edges ?? raw.links).map((e) => ({
+      source: String(e.source ?? e.source_id ?? ''),
+      target: String(e.target ?? e.target_id ?? ''),
+      edge_type: String(e.edge_type ?? 'wikilink'),
+      weight: typeof e.weight === 'number' ? e.weight : 1,
+    }));
+    return { nodes, edges };
+  },
+
+  async listCanvases(): Promise<CanvasSummary[]> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.DEMO_CANVASES;
+    }
+    const raw = await fetchJson<unknown>('/api/canvases');
+    return asArray<Record<string, unknown>>(raw, 'canvases', 'items').map((c) => ({
+      slug: String(c.slug ?? slugify(String(c.title ?? c.rel_path ?? ''))),
+      title: String(c.title ?? c.slug ?? 'Canvas'),
+      rel_path: String(c.rel_path ?? ''),
+      security_zone: c.security_zone === 'public' ? 'public' : 'private',
+      node_count: typeof c.node_count === 'number' ? c.node_count : undefined,
+      edge_count: typeof c.edge_count === 'number' ? c.edge_count : undefined,
+      updated_at: c.updated_at ? String(c.updated_at) : undefined,
+    }));
+  },
+
+  async getCanvas(slug: string): Promise<JsonCanvasDocument> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return { ...m.DEMO_CANVAS_DOC, slug };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(`/api/canvases/${encodeURIComponent(slug)}`);
+    const doc = (raw.canvas && typeof raw.canvas === 'object' ? raw.canvas : raw) as Record<string, unknown>;
+    return {
+      slug: String(raw.slug ?? slug),
+      title: String(raw.title ?? slug),
+      rel_path: raw.rel_path ? String(raw.rel_path) : undefined,
+      nodes: asArray(doc.nodes),
+      edges: asArray(doc.edges),
+    };
+  },
+
+  async search(query: string, opts?: { mode?: string; tree_path?: string; limit?: number }): Promise<SearchHit[]> {
+    if (!query.trim()) return [];
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.demoSearch(query).filter((h) => demoOwnerFlag || h.security_zone === 'public');
+    }
+    const qs = new URLSearchParams({ q: query });
+    if (opts?.mode) qs.set('mode', opts.mode);
+    if (opts?.tree_path) qs.set('tree_path', opts.tree_path);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const raw = await fetchJson<unknown>(`/api/search?${qs}`);
+    return asArray<Record<string, unknown>>(raw, 'hits', 'results', 'items').map((h) => ({
+      id: String(h.id ?? h.note_id ?? h.slug ?? ''),
+      slug: String(h.slug ?? ''),
+      title: String(h.title ?? h.slug ?? ''),
+      rel_path: String(h.rel_path ?? ''),
+      tree_path: h.tree_path ? String(h.tree_path) : null,
+      security_zone: h.security_zone === 'public' || h.zone === 'public' ? 'public' : 'private',
+      note_type: h.note_type ? String(h.note_type) : null,
+      maturity: typeof h.maturity === 'number' ? h.maturity : null,
+      author_type: h.author_type ? String(h.author_type) : undefined,
+      snippet: String(h.snippet ?? h.excerpt ?? ''),
+      score: Number(h.score ?? 0),
+      tags: Array.isArray(h.tags) ? h.tags.map(String) : undefined,
+      match_type: h.match_type ? String(h.match_type) : 'hybrid',
+    }));
+  },
+
+  async classifyWithJev(noteIdOrSlug: string): Promise<Record<string, unknown>> {
+    if (IS_DEMO_MODE) {
+      return {
+        status: 'CLASSIFIED',
+        suggested_path: 'engineering/infra',
+        confidence: 0.94,
+        maturity: 4.5,
+      };
+    }
+    return fetchJson<Record<string, unknown>>(
+      `/api/studio/jev/classify/${encodeURIComponent(noteIdOrSlug)}`,
+      { method: 'POST' },
+    );
+  },
+
+  async listTriage(): Promise<TriageItem[]> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.DEMO_TRIAGE.filter((t) => t.status === 'PENDING');
+    }
+    const raw = await fetchJson<unknown>('/api/studio/triage');
+    return asArray<Record<string, unknown>>(raw, 'items', 'triage', 'queue').map(normalizeTriageItem);
+  },
+
+  async decideTriage(payload: {
+    id: number;
+    note_id: string;
+    action: 'approve' | 'override' | 'lock' | 'dismiss';
+    tree_path?: string;
+    lock?: boolean;
+  }): Promise<void> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const item = m.DEMO_TRIAGE.find((t) => t.id === payload.id);
+      if (item) {
+        item.status =
+          payload.action === 'dismiss'
+            ? 'DISMISSED'
+            : payload.action === 'override'
+              ? 'OVERRIDDEN'
+              : 'APPROVED';
+      }
+      return;
+    }
+    await fetchJson('/api/studio/triage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async listProposals(): Promise<StagedProposal[]> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return [...m.DEMO_PROPOSALS];
+    }
+    const raw = await fetchJson<unknown>('/api/studio/proposals');
+    return asArray<Record<string, unknown>>(raw, 'proposals', 'items').map((p) => ({
+      id: String(p.id ?? ''),
+      agent_id: String(p.agent_id ?? 'agent'),
+      target_note_id: String(p.target_note_id ?? ''),
+      target_slug: p.target_slug ? String(p.target_slug) : undefined,
+      target_title: p.target_title ? String(p.target_title) : undefined,
+      target_path: p.target_path ? String(p.target_path) : undefined,
+      base_sha256: String(p.base_sha256 ?? ''),
+      unified_diff: String(p.unified_diff ?? ''),
+      rationale: String(p.rationale ?? ''),
+      status: (p.status as StagedProposal['status']) || 'OPEN',
+      created_at: String(p.created_at ?? ''),
+      resolved_at: p.resolved_at ? String(p.resolved_at) : null,
+    }));
+  },
+
+  async decideProposal(id: string, decision: 'approve' | 'reject'): Promise<void> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const found = m.DEMO_PROPOSALS.find((p) => p.id === id);
+      if (found) found.status = decision === 'approve' ? 'APPROVED' : 'REJECTED';
+      return;
+    }
+    await fetchJson('/api/studio/proposals', {
+      method: 'POST',
+      body: JSON.stringify({ id, decision, action: decision }),
+    });
+  },
+
+  async listConflicts(): Promise<ConflictFork[]> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.DEMO_CONFLICTS.filter((c) => !c.resolved_at);
+    }
+    const raw = await fetchJson<unknown>('/api/studio/conflicts');
+    return asArray<Record<string, unknown>>(raw, 'conflicts', 'items').map((c) => ({
+      id: Number(c.id ?? 0),
+      note_id: c.note_id ? String(c.note_id) : null,
+      slug: c.slug ? String(c.slug) : undefined,
+      title: c.title ? String(c.title) : undefined,
+      original_path: String(c.original_path ?? ''),
+      fork_path: String(c.fork_path ?? ''),
+      losing_actor: String(c.losing_actor ?? 'unknown'),
+      main_content: String(c.main_content ?? ''),
+      fork_content: String(c.fork_content ?? ''),
+      main_sha256: c.main_sha256 ? String(c.main_sha256) : undefined,
+      created_at: String(c.created_at ?? ''),
+      resolved_at: c.resolved_at ? String(c.resolved_at) : null,
+    }));
+  },
+
+  async resolveConflict(payload: {
+    id: number;
+    resolution: 'keep_main' | 'keep_fork' | 'custom_merge';
+    merged_content?: string;
+  }): Promise<void> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const found = m.DEMO_CONFLICTS.find((c) => c.id === payload.id);
+      if (found) found.resolved_at = new Date().toISOString();
+      return;
+    }
+    await fetchJson('/api/studio/conflicts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getStudioActivity(): Promise<StudioActivityResponse> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      return m.DEMO_ACTIVITY;
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/studio/activity');
+    const audit_log = asArray<Record<string, unknown>>(raw.audit_log ?? raw.activity ?? raw.events).map((a, i) => ({
+      id: Number(a.id ?? i),
+      agent_id: String(a.agent_id ?? a.actor ?? 'agent'),
+      action: String(a.action ?? 'read'),
+      target_path: a.target_path ? String(a.target_path) : null,
+      metadata: a.metadata && typeof a.metadata === 'object' ? (a.metadata as Record<string, unknown>) : undefined,
+      created_at: String(a.created_at ?? ''),
+    }));
+    const commits = asArray<Record<string, unknown>>(raw.commits ?? raw.git_commits).map((c) => {
+      const sha = String(c.sha ?? c.hash ?? '');
+      return {
+        sha,
+        short_sha: String(c.short_sha ?? sha.slice(0, 7)),
+        author: String(c.author ?? 'braind'),
+        message: String(c.message ?? ''),
+        timestamp: String(c.timestamp ?? c.date ?? ''),
+        files_changed: typeof c.files_changed === 'number' ? c.files_changed : undefined,
+      };
+    });
+    const countsRaw = raw.counts && typeof raw.counts === 'object' ? (raw.counts as Record<string, unknown>) : undefined;
+    return {
+      audit_log,
+      commits,
+      counts: countsRaw
+        ? {
+            inbox: Number(countsRaw.inbox ?? 0),
+            triage_pending: Number(countsRaw.triage_pending ?? 0),
+            proposals_open: Number(countsRaw.proposals_open ?? 0),
+            conflicts_open: Number(countsRaw.conflicts_open ?? 0),
+          }
+        : undefined,
+    };
+  },
+
+  async revertCommit(sha: string): Promise<void> {
+    if (IS_DEMO_MODE) return;
+    await fetchJson('/api/studio/git/revert', {
+      method: 'POST',
+      body: JSON.stringify({ sha }),
+    });
+  },
+
+  subscribeEvents(
+    onEvent: (ev: BrainSseEvent) => void,
+    onStatus: (status: 'live' | 'connecting' | 'offline') => void,
+  ): () => void {
+    if (IS_DEMO_MODE) {
+      onStatus('live');
+      return () => {};
+    }
+    let closed = false;
+    let source: EventSource | null = null;
+    let retryTimer: number | null = null;
+
+    const closeSource = () => {
+      if (retryTimer != null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (source) {
+        source.close();
+        source = null;
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      closeSource();
+      onStatus('connecting');
+      const next = new EventSource('/api/events', { withCredentials: true });
+      source = next;
+      next.onopen = () => onStatus('live');
+      const handleMsg = (e: MessageEvent, explicitType?: string) => {
+        let payload: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(String(e.data));
+          if (parsed && typeof parsed === 'object') payload = parsed as Record<string, unknown>;
+        } catch {
+          payload = { raw: e.data };
+        }
+        onEvent({
+          id: e.lastEventId || undefined,
+          type: explicitType || String(payload.type ?? payload.event ?? 'message'),
+          timestamp: String(payload.timestamp ?? new Date().toISOString()),
+          payload,
+        });
+      };
+      next.onmessage = (e) => handleMsg(e);
+      const namedTypes = [
+        'VaultDocumentChanged',
+        'ConflictForkCreated',
+        'JevClassificationCompleted',
+        'TriageDecisionRecorded',
+        'KnowledgeTreeMutated',
+        'AgentProposalSubmitted',
+        'AgentProposalApproved',
+      ];
+      for (const t of namedTypes) {
+        next.addEventListener(t, (e) => handleMsg(e as MessageEvent, t));
+      }
+      next.onerror = () => {
+        onStatus('offline');
+        if (source === next) {
+          next.close();
+          source = null;
+        }
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 4000);
+        }
+      };
+    };
+
+    const onUnload = () => {
+      closeSource();
+    };
+
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && !closed && !source) {
+        connect();
+      }
+    };
+
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pageshow', onPageShow);
+
+    connect();
+    return () => {
+      closed = true;
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pageshow', onPageShow);
+      closeSource();
+    };
+  },
+};

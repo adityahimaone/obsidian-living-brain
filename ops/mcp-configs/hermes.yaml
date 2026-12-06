@@ -1,0 +1,24 @@
+# Hermes Agent — Local VPS MCP Configuration (Unix Socket + Tailnet Fallback)
+# Runs co-located on the VPS with braind; zero public internet exposure.
+# Ensure the `hermes` service user is a member of group `brain` so it can access
+# `/run/braind/brain.sock` (mode 0660).
+
+mcp_servers:
+  obsidian-brain:
+    transport: unix_http
+    unix_socket: /run/braind/brain.sock
+    endpoint: http://localhost/mcp
+    headers:
+      Authorization: "Bearer ${BRAIN_HERMES_TOKEN}"
+    timeout_seconds: 15
+    # Optional fallback if Hermes runs on a different Tailnet node:
+    # transport: streamable_http
+    # url: http://brain-vps.tailnet.ts.net:8787/mcp
+
+  # Example read-only/scoped Stockpick Bot profile (separate process/token):
+  # stockpick-memory:
+  #   transport: unix_http
+  #   unix_socket: /run/braind/brain.sock
+  #   endpoint: http://localhost/mcp
+  #   headers:
+  #     Authorization: "Bearer ${BRAIN_STOCKPICK_TOKEN}"

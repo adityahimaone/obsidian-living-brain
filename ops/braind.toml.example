@@ -1,0 +1,234 @@
+# ==============================================================================
+# braind — Production Configuration Example (/etc/braind/braind.toml)
+# ==============================================================================
+# Copy to /etc/braind/braind.toml (chmod 600, owned by brain:brain).
+# Matches `brain_core::config::BrainConfig` verbatim.
+#
+# Secret hygiene:
+#   Prefer keeping secrets in /etc/braind/braind.env (loaded by braind.service):
+#     JEV_API_KEY, EMBEDDING_API_KEY, BRAIN_SESSION_SECRET, BRAIN_OWNER_DEV_TOKEN
+#   Environment variables automatically override values in this file.
+#   Never commit a populated braind.toml to Git.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Storage & Taxonomy Paths
+# ------------------------------------------------------------------------------
+# Canonical Vault directory (Git repository on LUKS-encrypted disk).
+# NEVER place vault-only folders (Keys/, Finance/) inside this directory.
+vault_dir = "/srv/brain/vault"
+
+# Derived SQLite WAL index (FTS5 + vector chunks + graph + sync_log + triage).
+# MUST live outside vault_dir so binary DB files are never synced or committed.
+db_path = "/var/lib/brain/index.db"
+
+# Single source of truth for Living Knowledge Tree + Jev Choice taxonomy.
+taxonomy_path = "/srv/brain/vault/_system/taxonomy.yaml"
+
+# Debounced Git Historian auto-commit interval (seconds). 300 = 5 minutes.
+git_debounce_secs = 300
+
+# ------------------------------------------------------------------------------
+# 2. Dual-Plane Network Listeners (ADR-0011 & ADR-0012)
+# ------------------------------------------------------------------------------
+# Public Web Plane (Public Garden + Owner Passkey/OAuth Portal).
+# Terminates TLS 1.3 directly via rustls using a 15-year Cloudflare Origin Cert.
+# Protected by UFW: allow :443 ONLY from Cloudflare IP ranges + tailscale0.
+public_listen = "0.0.0.0:443"
+
+# Canonical public origin used for WebAuthn RP origin & OpenGraph URLs.
+public_origin = "https://brain.yourdomain.com"
+
+# Private Tailnet Plane (Native WSS Sync + Streamable HTTP MCP + Companion API).
+# Replace 100.64.0.10 with your VPS Tailscale IPv4 (`tailscale ip -4`).
+# NEVER bind this to 0.0.0.0! Protected by UFW: allow :8787 ONLY on tailscale0.
+tailnet_listen = "100.64.0.10:8787"
+
+# Local VPS Unix Domain Socket for co-located 24/7 agents (Hermes, Stockpick).
+# Created under systemd RuntimeDirectory=/run/braind (mode 0750).
+unix_socket = "/run/braind/brain.sock"
+
+# ------------------------------------------------------------------------------
+# 3. Direct Origin TLS 1.3 (Cloudflare Origin Certificate)
+# ------------------------------------------------------------------------------
+# Generate in Cloudflare Dashboard -> SSL/TLS -> Origin Server -> Create Certificate
+# (15-year validity, RSA or ECDSA, covering brain.yourdomain.com).
+# Omit or comment out ONLY for local development over plain HTTP.
+tls_cert_path = "/etc/braind/certs/origin.pem"
+tls_key_path = "/etc/braind/certs/origin.key"
+
+# ------------------------------------------------------------------------------
+# 4. TypeSafe AI Jev & External Embedding APIs (0 MB Idle RAM)
+# ------------------------------------------------------------------------------
+# Endpoint for TypeSafe AI Jev System-1 engine (Choice / Score / Noul).
+jev_api_url = "https://api.typesafe.ai/v1/jev/batch"
+
+# Set via JEV_API_KEY env var in /etc/braind/braind.env (commented out here).
+# jev_api_key = ""
+
+# Recommended for first 48 hours: set true to queue all Jev classifications
+# in Triage without auto-moving files while tuning _system/taxonomy.yaml.
+jev_dry_run = false
+
+# Optional external embedding API (computed only on changed note chunks).
+# Set EMBEDDING_API_KEY / EMBEDDING_API_URL in /etc/braind/braind.env.
+# embedding_api_url = "https://api.openai.com/v1/embeddings"
+# embedding_api_key = ""
+
+# ------------------------------------------------------------------------------
+# 5. Owner Authentication (Single-Owner Passkey / OAuth / Dev Fallback)
+# ------------------------------------------------------------------------------
+# Owner email pinned for Passkey WebAuthn & optional OAuth verification.
+owner_email = "owner@yourdomain.com"
+
+# HMAC-SHA256 signing key for HttpOnly session cookies.
+# REQUIRED in production: generate with `openssl rand -hex 32` (or set BRAIN_SESSION_SECRET).
+session_secret = "REPLACE_WITH_64_HEX_SESSION_SECRET"
+
+# Optional bootstrap/dev login token (generate with `openssl rand -hex 32`).
+# Remove or leave unset in production once your Passkey (Touch ID / Face ID) is enrolled!
+owner_dev_token = "REPLACE_WITH_64_HEX_BOOTSTRAP_TOKEN"
+
+# ------------------------------------------------------------------------------
+# 6. Agent & Companion ACL Registry (ADR-0005 & ADR-0011)
+# ------------------------------------------------------------------------------
+# Generate unique high-entropy tokens per principal:
+#   openssl rand -hex 32
+#
+# Invariants enforced by Zone Gatekeeper regardless of ACL config:
+#   - `vault-only` paths (Keys/, Finance/, .env, *.key) are ALWAYS hard-blocked.
+#   - Direct writes are permitted ONLY inside `write_prefixes`.
+#   - Edits to human notes outside `write_prefixes` require `propose_edit`
+#     (when `can_propose = true`), creating a reviewable Staged Proposal.
+
+[[agents]]
+id = "antigravity"
+token = "REPLACE_WITH_UNIQUE_TOKEN_ANTIGRAVITY"
+read_prefixes = [
+  "00-Inbox/",
+  "10-Projects/",
+  "20-Areas/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+  "90-Archive/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Memory/",
+  "50-Daily/",
+]
+can_propose = true
+rate_limit_rpm = 120
+
+[[agents]]
+id = "claude-code"
+token = "REPLACE_WITH_UNIQUE_TOKEN_CLAUDE_CODE"
+read_prefixes = [
+  "00-Inbox/",
+  "10-Projects/",
+  "20-Areas/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+  "90-Archive/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Memory/",
+  "50-Daily/",
+]
+can_propose = true
+rate_limit_rpm = 120
+
+[[agents]]
+id = "codex"
+token = "REPLACE_WITH_UNIQUE_TOKEN_CODEX"
+read_prefixes = [
+  "00-Inbox/",
+  "10-Projects/",
+  "20-Areas/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Memory/",
+  "50-Daily/",
+]
+can_propose = true
+rate_limit_rpm = 120
+
+[[agents]]
+id = "cursor"
+token = "REPLACE_WITH_UNIQUE_TOKEN_CURSOR"
+read_prefixes = [
+  "00-Inbox/",
+  "10-Projects/",
+  "20-Areas/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Memory/",
+  "50-Daily/",
+]
+can_propose = true
+rate_limit_rpm = 120
+
+[[agents]]
+id = "hermes"
+token = "REPLACE_WITH_UNIQUE_TOKEN_HERMES"
+read_prefixes = [
+  "10-Projects/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Hermes/",
+  "40-Agents/Memory/",
+]
+can_propose = true
+rate_limit_rpm = 180
+
+[[agents]]
+id = "stockpick-bot"
+token = "REPLACE_WITH_UNIQUE_TOKEN_STOCKPICK_BOT"
+read_prefixes = [
+  "20-Areas/Trading/",
+  "40-Agents/Stockpick-Daily/",
+]
+write_prefixes = [
+  "00-Inbox/",
+  "40-Agents/Stockpick-Daily/",
+]
+can_propose = false
+rate_limit_rpm = 60
+
+[[agents]]
+id = "brain-companion"
+token = "REPLACE_WITH_UNIQUE_TOKEN_BRAIN_COMPANION"
+read_prefixes = ["*"]
+write_prefixes = [
+  "00-Inbox/",
+  "10-Projects/",
+  "20-Areas/",
+  "30-Knowledge/",
+  "40-Agents/",
+  "50-Daily/",
+  "60-Canvases/",
+  "90-Archive/",
+  "_system/",
+]
+can_propose = true
+rate_limit_rpm = 600

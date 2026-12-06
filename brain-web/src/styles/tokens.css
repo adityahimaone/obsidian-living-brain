@@ -1,0 +1,69 @@
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #faf9f6;
+  --bg-subtle: #f3f0e9;
+  --surface: #ffffff;
+  --surface-hover: #f7f4ee;
+  --surface-active: #ede9e0;
+  --ink: #161614;
+  --ink-2: #57544d;
+  --ink-3: #87837a;
+  --border: #e5e1d8;
+  --border-strong: #cec8ba;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-soft: #eff6ff;
+  --accent-border: #bfdbfe;
+  --ok: #15803d;
+  --ok-soft: #f0fdf4;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --code-bg: #f4f1ea;
+  --diff-add-bg: #ecfdf5;
+  --diff-add-ink: #065f46;
+  --diff-del-bg: #fef2f2;
+  --diff-del-ink: #991b1b;
+  --shadow-popover: 0 12px 32px rgba(22, 22, 20, 0.08), 0 1px 2px rgba(22, 22, 20, 0.06);
+  --font-serif: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --topbar-h: 48px;
+  --sidebar-w: 272px;
+  --ease-ui: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0d0e11;
+  --bg-subtle: #12141a;
+  --surface: #151820;
+  --surface-hover: #1b1f2a;
+  --surface-active: #222736;
+  --ink: #f1efe9;
+  --ink-2: #a5a198;
+  --ink-3: #6e6c65;
+  --border: #252935;
+  --border-strong: #373d4e;
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(96, 165, 250, 0.12);
+  --accent-border: rgba(96, 165, 250, 0.3);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.12);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --code-bg: #111319;
+  --diff-add-bg: rgba(16, 185, 129, 0.12);
+  --diff-add-ink: #6ee7b7;
+  --diff-del-bg: rgba(239, 68, 68, 0.14);
+  --diff-del-ink: #fca5a5;
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.04);
+}

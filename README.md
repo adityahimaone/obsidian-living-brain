@@ -1,0 +1,33 @@
+# Obsidian Living Brain — Architecture & Decision Record
+
+> Produced via `/grill-with-docs` — a relentless 3-round architectural interview grounded in the live vault at `/Users/adityahimawan/Documents/Obsidian`.
+
+## Documentation Tree
+
+```text
+obsidian-memory-architecture/
+├── README.md
+└── docs/
+    ├── architecture.md                                # Full system blueprint, diagrams, SQLite DDL, MCP, taxonomy, migration
+    ├── domain-model.md                                # DDD Bounded Contexts, Aggregates, Hard Invariants, Domain Event Bus
+    ├── glossary.md                                    # 21-term Ubiquitous Language Glossary
+    └── adr/
+        ├── 0001-canonical-hub-and-transport.md            # VPS 24/7 hub + Tailscale + real-time sync/Git + derived DB separation
+        ├── 0002-three-zone-security-model.md              # vault-only / private / public strict default-deny zones
+        ├── 0003-living-brain-web-portal-scope.md          # Full Living Brain Web App (Reader, Editor, Graph, Tree, Triage, Inspector)
+        ├── 0004-livesync-bridge-and-conflict-law.md       # [Superseded by ADR-0012] Original CouchDB bridge (Conflict Law retained)
+        ├── 0005-agent-memory-write-policy.md              # Scoped Direct-Write Namespaces + Provenance + Staged Proposals
+        ├── 0006-hybrid-brain-index-and-mcp.md             # Single-file SQLite WAL (FTS5 + sqlite-vec + Graph + Jev Router) + MCP
+        ├── 0007-hybrid-jev-categorization-engine.md       # 24/7 VPS Jev Daemon (Choice/Score/Noul) + unified Obsidian plugin
+        ├── 0008-hybrid-dual-tree-architecture.md          # Clean Disk Spine + Multi-Axis Living Knowledge Tree + Auto .canvas
+        ├── 0009-go-brain-core-and-lean-web-stack.md       # [Superseded by ADR-0012] Original Go + CouchDB + Caddy stack
+        ├── 0010-obsidian-web-fidelity.md                  # Full OFM (pulldown-cmark) + interactive JSON Canvas 1.0 viewer
+        ├── 0011-subdomain-edge-and-auth.md                # Cloudflare + Direct rustls Origin TLS + Passkey/OAuth + zero-leak routing
+        └── 0012-single-process-rust-core-and-native-sync.md # 1-process Rust braind (~12-25 MB RAM), Native WSS Sync, embedded Vite/React
+```
+
+## Quick Links
+- **Start here:** [System Architecture Blueprint](docs/architecture.md)
+- **Domain boundaries & invariants:** [Domain Model](docs/domain-model.md)
+- **Ubiquitous language:** [Glossary](docs/glossary.md)
+- **All 12 Architecture Decision Records:** `docs/adr/0001-*.md` through `docs/adr/0012-*.md`
