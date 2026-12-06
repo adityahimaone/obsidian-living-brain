@@ -11,12 +11,12 @@
     .\ops\install-plugin-windows.ps1
 
 .EXAMPLE
-    .\ops\install-plugin-windows.ps1 -VaultPath "C:\Users\Aditya\Documents\Obsidian" -DeviceName "aditya-rtx-4070-super"
+    .\ops\install-plugin-windows.ps1 -VaultPath "D:\Obsidian" -DeviceName "aditya-rtx-4070-super"
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$VaultPath,
+    [string]$VaultPath = "D:\Obsidian",
 
     [Parameter(Mandatory = $false)]
     [string]$Token,
@@ -70,9 +70,9 @@ foreach ($file in $requiredFiles) {
     }
 }
 
-# 2. Prompt for Obsidian Vault path
-if ([string]::IsNullOrWhiteSpace($VaultPath)) {
-    $defaultVault = Join-Path $env:USERPROFILE "Documents\Obsidian"
+# 2. Prompt for Obsidian Vault path if not passed explicitly
+if (-not $PSBoundParameters.ContainsKey("VaultPath")) {
+    $defaultVault = if ([string]::IsNullOrWhiteSpace($VaultPath)) { "D:\Obsidian" } else { $VaultPath }
     $inputVault = Read-Host "Obsidian Vault folder path [$defaultVault]"
     $VaultPath = if ([string]::IsNullOrWhiteSpace($inputVault)) { $defaultVault } else { $inputVault.Trim().Trim('"') }
 }
@@ -157,6 +157,7 @@ $excludedPrefixes = @(
     "Notes/Finance/",
     ".obsidian/",
     ".trash/",
+    "_system/_trash/",
     ".git/",
     ".stfolder/",
     ".evomem.db",

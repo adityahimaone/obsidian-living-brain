@@ -1,7 +1,7 @@
 # System Architecture Blueprint — Obsidian Living Brain
 
-> **Status:** Locked via `/grill-with-docs` v2 (ADRs `0001`–`0015`, [glossary.md](glossary.md), [domain-model.md](domain-model.md))
-> **Target Properties:** Fast (<10ms local queries, zero-leak dithered Lock Screen), Reliable (zero silent data loss, Git-backed, auto-forking conflicts, live Per-Device Sync Telemetry), Ultra-Lightweight (**1 single OS process**, **~12–25 MB idle RAM**, zero CouchDB, zero Node/Bun on VPS), Zero-Leak (Full Vault Lock Gate + `vault-only` airgap + Argon2id/WebAuthn Passkeys), Living Tree + Graph + Agent Memory + 24/7 Jev Intelligence + Editorial UI Craft.
+> **Status:** Locked via `/grill-with-docs` v3 (ADRs `0001`–`0017`, [glossary.md](glossary.md), [domain-model.md](domain-model.md))
+> **Target Properties:** Fast (<10ms local queries, zero-leak dithered Lock Screen), Reliable (zero silent data loss, Git-backed, auto-forking conflicts, 30-day Soft-Delete Trash Bin, live Per-Device Sync Telemetry), Ultra-Lightweight (**1 single OS process**, **~12–25 MB idle RAM**, zero CouchDB, zero Node/Bun on VPS), Zero-Leak (Full Vault Lock Gate + `vault-only` airgap + Argon2id/WebAuthn Passkeys), Living Tree + 3-Pane Master-Detail + Miller Columns Explorer (`/browse`) + Vault Hygiene Scanner (`/studio/hygiene`) + Graph + Agent Memory + 24/7 Jev Intelligence + Editorial UI Craft.
 
 ---
 
@@ -152,7 +152,8 @@ Your existing `/Users/adityahimawan/Documents/Obsidian` layout maps cleanly with
     ├── Templates/                    # ← Templates/ + Notes/Templates/
     ├── Excalidraw/                   # ← Excalidraw/ (with auto-export SVG enabled)
     ├── assets/                       # Images & attachments
-    └── _conflicts/                   # Auto-forked Conflict Forks (ADR-0004)
+    ├── _conflicts/                   # Auto-forked Conflict Forks (ADR-0004)
+    └── _trash/                       # 30-day Soft-Delete Trash Bin quarantine (<ts>__<encoded-path>, ADR-0016)
 
 # STRICTLY ISOLATED — NEVER IN CANONICAL VAULT OR SYNC ENGINE:
 ~/Vault-Private-Keys/                 # ← Notes/Keys/ + Notes/Finance/ (Local / E2EE-only)
@@ -466,6 +467,26 @@ CREATE TABLE sync_devices (
     last_seen_at        TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
+
+-- 12. 30-Day Soft-Delete Trash Bin Registry (ADR-0016)
+CREATE TABLE trashed_items (
+    id                  TEXT PRIMARY KEY,          -- UUIDv7 trash record ID
+    note_id             TEXT,                      -- Original frontmatter UUIDv7 (if Markdown note)
+    original_rel_path   TEXT NOT NULL,             -- Canonical path prior to soft-delete
+    trash_rel_path      TEXT NOT NULL UNIQUE,      -- '_system/_trash/<ts>__<encoded-path>'
+    title               TEXT NOT NULL,
+    content_sha256      TEXT NOT NULL,
+    word_count          INTEGER NOT NULL DEFAULT 0,
+    size_bytes          INTEGER NOT NULL DEFAULT 0,
+    backlinks_count     INTEGER NOT NULL DEFAULT 0,
+    deleted_by          TEXT NOT NULL DEFAULT 'web', -- 'web' | 'hygiene' | 'human:<device>'
+    reason              TEXT,                      -- Optional tag (e.g. 'sync_conflicts', 'duplicates', 'manual')
+    deleted_at          TEXT NOT NULL,
+    expires_at          TEXT NOT NULL,             -- deleted_at + 30 days (auto-swept by braind)
+    restored_at         TEXT,                      -- Set when restored via POST /api/studio/trash/:id/restore
+    purged_at           TEXT                       -- Set on permanent delete, Empty Trash, or 30-day expiry sweep
+);
+CREATE INDEX idx_trashed_active ON trashed_items(restored_at, purged_at, expires_at);
 ```
 
 ---
@@ -505,12 +526,13 @@ Exposed **strictly on the Tailscale interface** (Bearer token per agent) for Ant
 | Route / Endpoint | Unauthenticated Visitor (`IsOwner=false`) | Authenticated Owner (`IsOwner=true`) |
 | :--- | :--- | :--- |
 | `/` (SPA shell) | **Dithered Lock Screen ONLY** (Biometric Passkey + Argon2id Password form + Theme toggle; zero sidebar/notes/counts) | Full Owner Dashboard (dithered hero, Per-Device Sync progress cards, Inbox/Triage/Proposal/Conflict alerts, recent notes) |
-| `/n/:slug` (HTML SSR) | Bare `index.html` with **zero** injected note title, OG tags, or `<article id="ssr-note">` (renders Lock Screen cleanly) | Authenticated OFM reader (`Cache-Control: private, no-store, max-age=0`, `Vary: Cookie`) + 1-click CodeMirror 6 editor + Jev re-classify |
+| `/n/:slug` (HTML SSR) | Bare `index.html` with **zero** injected note title, OG tags, or `<article id="ssr-note">` (renders Lock Screen cleanly) | Authenticated OFM reader (`Cache-Control: private, no-store, max-age=0`, `Vary: Cookie`) + Note Action Toolbar (`Edit`, `Rename`, `Move`, `Classify with Jev`, `Move to Trash`) + 1-click CodeMirror 6 editor |
+| `/browse` | Lock Screen (`GET /api/folders`, `/api/notes*` → `401`) | Dedicated **Miller Columns Explorer** matching Obsidian's `column-explorer` (side-by-side folder/file columns, breadcrumb bar `← → Obsidian › CPNS-2026 › 04-Mock-Exams`, `Recents` & `Quick Access`, `←/→/↑/↓/Enter` keyboard navigation) |
 | `/tree` | Lock Screen (`GET /api/tree` → `401`) | Full Multi-Axis D3 Knowledge Tree with `useViewportZoomGuard` pinch-to-zoom isolation + maturity heat |
 | `/graph` | Lock Screen (`GET /api/graph` → `401`) | 60 FPS WebGL Global Graph View with subtle empty-canvas dither backdrop + `useViewportZoomGuard` |
 | `/canvas/:slug` | Lock Screen (`GET /api/canvases*` → `401`) | Interactive JSON Canvas 1.0 pan/zoom viewer with `useViewportZoomGuard` + crisp zoom toolbar (`-`, `100%`, `+`, `Fit`) |
-| `/api/notes*`, `/api/search`, `/api/events`, `/api/devices`, `/api/assets/*` | `401 Unauthorized` (`{"error":"authentication_required"}`) | Full owner JSON/SSE/asset responses (`Cache-Control: private, no-store, max-age=0`) |
-| `/api/studio/*` (`/studio/triage`, `/studio/agents`, `/studio/conflicts`) | `404 Not Found` (stealth) | **Jev Triage Console**, **Agent Memory Inspector**, and **Conflict Fork Resolver** |
+| `/api/notes*`, `/api/notes/:slug/rename`, `/api/notes/bulk-trash`, `/api/folders`, `/api/search`, `/api/events`, `/api/devices`, `/api/assets/*` | `401 Unauthorized` (`{"error":"authentication_required"}`) | Full owner JSON/SSE/asset responses + atomic note CRUD (`PATCH /api/notes/:slug/rename`, `DELETE /api/notes/:slug`, `POST /api/notes/bulk-trash` with `Cache-Control: private, no-store, max-age=0`) |
+| `/api/studio/*` (`/studio/triage`, `/studio/agents`, `/studio/conflicts`, `/studio/hygiene`) | `404 Not Found` (stealth) | **Jev Triage Console**, **Agent Memory Inspector**, **Conflict Fork Resolver**, **Vault Hygiene Scanner** (`POST /api/studio/hygiene/scan?include_jev=bool`), and **30-Day Trash Bin** (`GET /api/studio/trash`, `POST /api/studio/trash/:id/restore`, `DELETE /api/studio/trash/:id`, `POST /api/studio/trash/empty`) |
 | `/api/health` | `200 { status, version, locked: true }` (zero private stats) | Full operational health status |
 | `/api/auth/login`, `/api/auth/passkey/login/*` | Rate-limited Argon2id password login (`POST /api/auth/login`) + cryptographic `webauthn-rs` Passkey assertion (`/start`, `/finish`) | Session cookie (`HttpOnly; Secure; SameSite=Lax`); Security & Passkeys panel (`/api/auth/passkeys`, `/register/start`, `/register/finish`) + first-login 1-click Passkey enrollment banner |
 
@@ -524,6 +546,25 @@ Exposed **strictly on the Tailscale interface** (Bearer token per agent) for Ant
 - **Emil Kowalski Interaction Craft:** Standardized `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)`, `--ease-in-out`, and `--ease-drawer`; zero `transition: all`; zero `ease-in`; zero `scale(0)` (enters from `scale(0.95); opacity: 0`); `scale(0.97)` on `:active`; zero animation on `Cmd+K` Command Palette; hover transforms gated behind `@media (hover: hover) and (pointer: fine)`.
 - **Trackpad Pinch-to-Zoom Isolation (`useViewportZoomGuard`):** Non-passive `{ passive: false }` `wheel` + Safari `gesturestart`/`gesturechange`/`gestureend` listeners paired with `touch-action: none` and `overscroll-behavior: contain` across `/graph`, `/canvas/:slug`, and `/tree`, guaranteeing trackpad pinch zooms the diagram canvas cleanly while `window.visualViewport.scale` remains `1`.
 - **Bundle & Edge Safety:** Heavy views (CodeMirror 6, Mermaid, KaTeX, WebGL Graph, D3 Tree, Canvas) remain strictly `React.lazy` route-split; Cloudflare Cache Rule bypasses edge cache when the session cookie is present; all authenticated responses carry `Cache-Control: private, no-store, max-age=0` + `Vary: Cookie`.
+
+### 7.4 3-Pane Master-Detail Explorer, Miller Columns (`/browse`) & Full Online Note CRUD (ADR-0016)
+- **3-Pane Master-Detail Shell:**
+  - **Pane 1 (Primary Sidebar, `~236px`):** Clean `Tree | Folders` hierarchy ONLY (never inline-dumping 1,051 leaf notes), plus `Recents`, `Quick New Note (+)`, `Miller Explorer (/browse)`, `Vault Hygiene / Trash` badge, and compact `Device Sync` widget.
+  - **Pane 2 (Collapsible Child File Sidebar, `~296px`):** Displays notes in the active branch/folder with breadcrumb header, subfolder chips, `+` Quick New Note scoped to the current folder/branch, instant filter + sort (`Name`, `Updated`, `Words`, `Backlinks`), keyboard `↑/↓/Enter` navigation, 1-line preview snippet + backlink count + relative path badge, inline `Rename`/`Move`/`Edit`/`Delete` actions, and `Shift+Click` multi-select checkboxes with a floating Bulk `Move` / `Move to Trash` bar.
+  - **Pane 3 (Main Workspace):** Clean OFM Reader or live CodeMirror 6 Editor paired with a top Note Toolbar (`Edit`, `Rename`, `Move`, `Classify with Jev`, `Move to Trash`).
+- **Miller Columns Explorer (`/browse`):** Horizontal multi-column file explorer matching Obsidian's `column-explorer`—featuring breadcrumb history (`← → Obsidian › CPNS-2026 › 04-Mock-Exams`), `Recents` & `Quick Access`, and `←/→/↑/↓/Enter` keyboard traversal.
+- **Full Online Note CRUD & Soft-Delete Sync Law:**
+  - **`PATCH /api/notes/:slug/rename`** (`{ new_rel_path }`): Atomic disk move preserving frontmatter `id:`, path-qualified wikilink rewrite across active notes, SQLite reindex, WS `rename` delta broadcast, and attributed Git commit.
+  - **`DELETE /api/notes/:slug` & `POST /api/notes/bulk-trash`** (`{ paths }`): Quarantines files to `_system/_trash/<ts>__<encoded-path>`, inserts `trashed_items` rows (`expires_at = deleted_at + 30d`), purges active SQLite index/graph/tree entries, broadcasts WS `delete` deltas to Mac/Windows/Android, and records an attributed Git commit.
+  - **Trash Bin Lifecycle (`/api/studio/trash*`):** `GET /api/studio/trash`, `POST /api/studio/trash/:id/restore` (restores file + reindexes + broadcasts WS `upsert`), `DELETE /api/studio/trash/:id`, `POST /api/studio/trash/empty`, and a lightweight background 30-day expiry sweep inside `braind`.
+
+### 7.5 Automated Vault Hygiene & Trash Scanner (`/studio/hygiene` — ADR-0017)
+- **4-Category Scanner (`POST /api/studio/hygiene/scan?include_jev=bool`):** Scans all active non-`vault-only` vault files (excluding `_system/_trash/`) into four checkbox-grouped categories:
+  1. `sync_conflicts`: Syncthing/sync conflict artifacts (`*.sync-conflict-*`, `*.conflict.md`, `_conflicts/*`).
+  2. `empty_untitled`: `0`-byte files, `Untitled*.md/.canvas/.base`, and `< 15 words` stubs with `0` backlinks.
+  3. `duplicates`: Exact `content_sha256` matches and same-normalized-title duplicate groups, highlighting a recommended `KEEP` copy (ranked by backlinks → Disk Spine path → recency) and listing redundant copies with path, byte size, word count, backlinks, and updated date.
+  4. `stale_orphans`: Untouched notes (`> 90 days`, `0` incoming + `0` outgoing links, `< 80 words`), optionally enriched when `include_jev=true` with Jev `Noul("is_low_value_trash")` and `Score("keep_value")`.
+- **Non-Negotiable Safety Guardrails:** Never auto-prechecks notes with `backlinks > 0` or `word_count >= 150`; displays `⚠ N backlinks` warning badges; provides a live side-by-side preview drawer before checking; executes 1-click **"Move Selected (N) to Trash"** (reversible 30-day Soft-Delete Trash Bin + Git commit) alongside an integrated **Trash Bin** tab for Restore / Empty Trash.
 
 ---
 
@@ -555,6 +596,7 @@ Exposed **strictly on the Tailscale interface** (Bearer token per agent) for Ant
 | **TypeSafe AI Jev API outage or rate limit** | Exponential backoff queue in SQLite `jev_jobs` | Notes remain safe in `00-Inbox/`; fully readable/searchable immediately via FTS5; classified automatically when Jev recovers |
 | **Buggy agent floods or corrupts a write namespace** | Per-agent RPM rate limit + Scoped Write Namespace + Staged Proposals for human notes | Revoke agent token in `braind` + `git revert <commit-range>` (1 command) |
 | **Accidental secret pasted in a `publish: true` note** | Zone Gatekeeper regex secret scanner (`sk-`, `ghp_`, private key headers) + Jev `is_sensitive_candidate` Noul | Gatekeeper immediately demotes note to `private` and raises a high-priority Web alert |
+| **Accidental note deletion or bulk hygiene cleanup mistake** | 30-day Soft-Delete Trash Bin (`_system/_trash/` + `trashed_items`) + auto-precheck guards (`backlinks > 0`, `word_count >= 150`) + Git Historian | Open `/studio/hygiene` → **Trash Bin** tab and click **Restore** (restores file, reindexes, broadcasts WS `upsert` to all devices), or `git checkout` from Git history |
 | **Corrupted SQLite index (`/var/lib/brain/index.db`)** | Index is 100% derived from Canonical Vault FS | Run `braind reindex` — rebuilds FTS5, Graph, Tree, and embeddings cleanly from Markdown in seconds |
 | **Total VPS Loss** | Off-VPS Git repo + encrypted R2/B2 snapshot + local copies on Mac/Windows/Mobile | Provision new VPS, clone Canonical Vault, restore `taxonomy.yaml`, run `braind init` |
 

@@ -7,12 +7,14 @@ import { DitherSkeleton } from '@/components/DitherSurface';
 import { HomePage } from '@/pages/HomePage';
 import { NotePage } from '@/pages/NotePage';
 
+const MillerBrowserPage = lazy(() => import('@/pages/MillerBrowserPage'));
 const TreeExplorerPage = lazy(() => import('@/pages/TreeExplorerPage'));
 const GraphPage = lazy(() => import('@/pages/GraphPage'));
 const CanvasViewerPage = lazy(() => import('@/pages/CanvasViewerPage'));
 const StudioTriagePage = lazy(() => import('@/pages/StudioTriagePage'));
 const StudioAgentsPage = lazy(() => import('@/pages/StudioAgentsPage'));
 const StudioConflictsPage = lazy(() => import('@/pages/StudioConflictsPage'));
+const StudioHygienePage = lazy(() => import('@/pages/StudioHygienePage'));
 
 function RouteLoading({ label }: { label: string }) {
   return (
@@ -37,6 +39,12 @@ function ActiveRoute() {
       return <HomePage />;
     case 'note':
       return <NotePage slug={route.slug} />;
+    case 'browse':
+      return (
+        <Suspense fallback={<RouteLoading label="Miller Columns Explorer" />}>
+          <MillerBrowserPage />
+        </Suspense>
+      );
     case 'tree':
       return (
         <Suspense fallback={<RouteLoading label="D3 Knowledge Tree" />}>
@@ -71,6 +79,12 @@ function ActiveRoute() {
       return (
         <Suspense fallback={<RouteLoading label="Conflict Fork Resolver" />}>
           <StudioConflictsPage />
+        </Suspense>
+      );
+    case 'studio-hygiene':
+      return (
+        <Suspense fallback={<RouteLoading label="Vault Hygiene & Trash Scanner" />}>
+          <StudioHygienePage />
         </Suspense>
       );
     case 'not-found':

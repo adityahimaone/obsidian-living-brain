@@ -3,6 +3,7 @@ pub mod db;
 pub mod domain;
 pub mod error;
 pub mod git_historian;
+pub mod hygiene;
 pub mod jev;
 pub mod parser;
 pub mod sync_store;
@@ -11,7 +12,7 @@ pub mod tree;
 pub use config::{AgentConfig, BrainConfig};
 pub use db::{
     AccessScope, BrainDb, DeviceSyncStatus, DeviceSyncUpsert, SearchMode, SearchQuery,
-    TailscalePeerUpsert,
+    TailscalePeerUpsert, TrashedItemRecord,
 };
 pub use domain::{
     Actor, DomainEvent,
@@ -21,5 +22,11 @@ pub use domain::{
 };
 pub use error::{BrainError, BrainResult};
 pub use git_historian::{GitCommitInfo, GitHistorian};
-pub use jev::{JevClient, JevDecision, JevFeedbackEntry, JevJudgment};
-pub use sync_store::{SyncStore, WriteOutcome, WriteRequest};
+pub use hygiene::{
+    DuplicateGroup, HygieneCandidate, HygienePreviewResponse, HygieneScanReport, HygieneSummary,
+    preview_vault_file, scan_vault_hygiene,
+};
+pub use jev::{JevClient, JevDecision, JevFeedbackEntry, JevHygieneScore, JevJudgment};
+pub use sync_store::{
+    RenameOutcome, RestoreOutcome, SoftDeleteOutcome, SyncStore, WriteOutcome, WriteRequest,
+};

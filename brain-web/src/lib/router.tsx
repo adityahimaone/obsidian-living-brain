@@ -4,22 +4,26 @@ import type { SsrNotePayload } from '@/types/brain';
 export type RouteMatch =
   | { name: 'home' }
   | { name: 'note'; slug: string }
+  | { name: 'browse' }
   | { name: 'tree' }
   | { name: 'graph' }
   | { name: 'canvas'; slug: string }
   | { name: 'studio-triage' }
   | { name: 'studio-agents' }
   | { name: 'studio-conflicts' }
+  | { name: 'studio-hygiene' }
   | { name: 'not-found'; path: string };
 
 export function matchRoute(pathname: string): RouteMatch {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/') return { name: 'home' };
+  if (clean === '/browse') return { name: 'browse' };
   if (clean === '/tree') return { name: 'tree' };
   if (clean === '/graph') return { name: 'graph' };
   if (clean === '/studio/triage') return { name: 'studio-triage' };
   if (clean === '/studio/agents') return { name: 'studio-agents' };
   if (clean === '/studio/conflicts') return { name: 'studio-conflicts' };
+  if (clean === '/studio/hygiene') return { name: 'studio-hygiene' };
 
   if (clean.startsWith('/n/')) {
     const slug = decodeURIComponent(clean.slice(3));

@@ -128,6 +128,7 @@ async fn cmd_init(config_path: Option<PathBuf>) -> Result<()> {
         "_system/Excalidraw",
         "_system/assets",
         "_system/_conflicts",
+        "_system/_trash",
     ];
     for d in spine_dirs {
         fs::create_dir_all(cfg.vault_dir.join(d))?;

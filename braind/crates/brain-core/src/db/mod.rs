@@ -67,6 +67,9 @@ pub struct NoteRecord {
     pub content_sha256: String,
     pub sync_seq: i64,
     pub word_count: usize,
+    pub size_bytes: usize,
+    pub excerpt: String,
+    pub backlink_count: usize,
     pub frontmatter_json: String,
     pub rendered_html: Option<String>,
     pub created_at: String,
@@ -86,6 +89,9 @@ pub struct NoteSummary {
     pub author_type: String,
     pub author_id: String,
     pub word_count: usize,
+    pub size_bytes: usize,
+    pub excerpt: String,
+    pub backlink_count: usize,
     pub updated_at: String,
 }
 
@@ -105,6 +111,8 @@ pub struct NoteUpsert {
     pub content_sha256: String,
     pub sync_seq: i64,
     pub word_count: usize,
+    pub size_bytes: usize,
+    pub excerpt: String,
     pub frontmatter_json: String,
     pub rendered_html: String,
     pub tags_text: String,
@@ -332,7 +340,36 @@ pub struct DashboardStats {
     pub pending_triage: usize,
     pub open_proposals: usize,
     pub unresolved_conflicts: usize,
+    pub trash_count: usize,
     pub latest_sync_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashedItemRecord {
+    pub id: String,
+    pub original_rel_path: String,
+    pub trash_rel_path: String,
+    pub title: String,
+    pub reason: String,
+    pub size_bytes: usize,
+    pub word_count: usize,
+    pub content_sha256: Option<String>,
+    pub deleted_at: String,
+    pub expires_at: String,
+    pub days_remaining: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteHygieneRow {
+    pub id: String,
+    pub rel_path: String,
+    pub title: String,
+    pub content_sha256: String,
+    pub word_count: usize,
+    pub size_bytes: usize,
+    pub backlink_count: usize,
+    pub outlink_count: usize,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +383,11 @@ pub struct FacetNoteRow {
     pub maturity: Option<f64>,
     pub note_type: Option<String>,
     pub security_zone: SecurityZone,
+    pub excerpt: String,
+    pub word_count: usize,
+    pub backlink_count: usize,
+    pub size_bytes: usize,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +400,11 @@ pub struct AccessibleNoteRow {
     pub maturity: Option<f64>,
     pub note_type: Option<String>,
     pub security_zone: SecurityZone,
+    pub excerpt: String,
+    pub word_count: usize,
+    pub backlink_count: usize,
+    pub size_bytes: usize,
+    pub updated_at: String,
 }
 
 pub struct BrainDb {
@@ -413,6 +460,8 @@ impl BrainDb {
                 content_sha256   TEXT NOT NULL,
                 sync_seq         INTEGER NOT NULL DEFAULT 0,
                 word_count       INTEGER NOT NULL DEFAULT 0,
+                size_bytes       INTEGER NOT NULL DEFAULT 0,
+                excerpt          TEXT NOT NULL DEFAULT '',
                 frontmatter_json TEXT NOT NULL,
                 rendered_html    TEXT,
                 created_at       TEXT NOT NULL,
@@ -561,8 +610,47 @@ impl BrainDb {
                 updated_at          TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sync_devices_ip ON sync_devices(tailnet_ip);
+
+            -- 12. Soft-Delete Trash Registry (ADR-0016 / ADR-0017)
+            CREATE TABLE IF NOT EXISTS trashed_items (
+                id                TEXT PRIMARY KEY,
+                original_rel_path TEXT NOT NULL,
+                trash_rel_path    TEXT NOT NULL UNIQUE,
+                title             TEXT NOT NULL,
+                reason            TEXT NOT NULL,
+                size_bytes        INTEGER NOT NULL DEFAULT 0,
+                word_count        INTEGER NOT NULL DEFAULT 0,
+                content_sha256    TEXT,
+                deleted_at        TEXT NOT NULL,
+                expires_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trashed_deleted_at ON trashed_items(deleted_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_trashed_expires_at ON trashed_items(expires_at ASC);
             "#,
         )?;
+
+        // Idempotent schema migration for pre-v3 SQLite databases
+        let mut existing_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(notes)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows.flatten() {
+                existing_cols.insert(col);
+            }
+        }
+        if !existing_cols.contains("size_bytes") {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("excerpt") {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN excerpt TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -577,7 +665,21 @@ impl BrainDb {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
 
-        // Disambiguate slug if another note already owns this slug
+        // Remove any stale row occupying the same rel_path with a different id FIRST
+        // (e.g. reindexing a file without frontmatter `id:`), so it doesn't collide with its own slug!
+        if let Some(old_id) = tx
+            .query_row(
+                "SELECT id FROM notes WHERE rel_path = ?1 AND id != ?2",
+                params![&input.rel_path, &input.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&old_id])?;
+            tx.execute("DELETE FROM notes WHERE id = ?1", params![&old_id])?;
+        }
+
+        // Disambiguate slug if another note (at a different rel_path) already owns this slug
         let mut slug = input.slug.clone();
         let existing_slug_owner: Option<String> = tx
             .query_row(
@@ -602,29 +704,16 @@ impl BrainDb {
                 }
             }
 
-        // Remove any stale row occupying the same rel_path with a different id (e.g. replaced file)
-        if let Some(old_id) = tx
-            .query_row(
-                "SELECT id FROM notes WHERE rel_path = ?1 AND id != ?2",
-                params![&input.rel_path, &input.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&old_id])?;
-            tx.execute("DELETE FROM notes WHERE id = ?1", params![&old_id])?;
-        }
-
         tx.execute(
             r#"
             INSERT INTO notes (
                 id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
                 author_type, author_id, content_sha256, sync_seq, word_count,
-                frontmatter_json, rendered_html, created_at, updated_at
+                size_bytes, excerpt, frontmatter_json, rendered_html, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?16
+                ?14, ?15, ?16, ?17, ?18, ?18
             )
             ON CONFLICT(id) DO UPDATE SET
                 rel_path         = excluded.rel_path,
@@ -639,6 +728,8 @@ impl BrainDb {
                 content_sha256   = excluded.content_sha256,
                 sync_seq         = CASE WHEN excluded.sync_seq > 0 THEN excluded.sync_seq ELSE notes.sync_seq END,
                 word_count       = excluded.word_count,
+                size_bytes       = excluded.size_bytes,
+                excerpt          = excluded.excerpt,
                 frontmatter_json = excluded.frontmatter_json,
                 rendered_html    = excluded.rendered_html,
                 updated_at       = excluded.updated_at
@@ -657,6 +748,8 @@ impl BrainDb {
                 &input.content_sha256,
                 input.sync_seq,
                 input.word_count as i64,
+                input.size_bytes as i64,
+                &input.excerpt,
                 &input.frontmatter_json,
                 &input.rendered_html,
                 &now
@@ -734,6 +827,17 @@ impl BrainDb {
             .optional()?;
         if let Some(ref note_id) = id {
             tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note_id])?;
+            tx.execute("DELETE FROM note_facets WHERE note_id = ?1", params![note_id])?;
+            tx.execute(
+                "DELETE FROM edges WHERE source_id = ?1 OR target_id = ?1",
+                params![note_id],
+            )?;
+            tx.execute("DELETE FROM note_chunks WHERE note_id = ?1", params![note_id])?;
+            tx.execute("DELETE FROM triage_queue WHERE note_id = ?1", params![note_id])?;
+            tx.execute(
+                "DELETE FROM staged_proposals WHERE target_note_id = ?1",
+                params![note_id],
+            )?;
             tx.execute("DELETE FROM notes WHERE id = ?1", params![note_id])?;
         }
         tx.commit()?;
@@ -834,16 +938,20 @@ impl BrainDb {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = match access {
             AccessScope::Public => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE slug = ?1 AND security_zone = 'public'"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.slug = ?1 AND n.security_zone = 'public'"
             }
             AccessScope::Owner | AccessScope::Agent { .. } => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE slug = ?1"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.slug = ?1"
             }
         };
         let mut rec = conn
@@ -866,16 +974,20 @@ impl BrainDb {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = match access {
             AccessScope::Public => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE id = ?1 AND security_zone = 'public'"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.id = ?1 AND n.security_zone = 'public'"
             }
             AccessScope::Owner | AccessScope::Agent { .. } => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE id = ?1"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.id = ?1"
             }
         };
         let mut rec = conn
@@ -898,16 +1010,20 @@ impl BrainDb {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = match access {
             AccessScope::Public => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE rel_path = ?1 AND security_zone = 'public'"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.rel_path = ?1 AND n.security_zone = 'public'"
             }
             AccessScope::Owner | AccessScope::Agent { .. } => {
-                "SELECT id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                        author_type, author_id, content_sha256, sync_seq, word_count,
-                        frontmatter_json, rendered_html, created_at, updated_at
-                 FROM notes WHERE rel_path = ?1"
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path, n.note_type, n.maturity,
+                        n.author_type, n.author_id, n.content_sha256, n.sync_seq, n.word_count,
+                        n.size_bytes, n.excerpt,
+                        (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id) AS backlink_count,
+                        n.frontmatter_json, n.rendered_html, n.created_at, n.updated_at
+                 FROM notes n WHERE n.rel_path = ?1"
             }
         };
         let mut rec = conn
@@ -935,36 +1051,44 @@ impl BrainDb {
         let (sql, pattern) = match (access, tree_path) {
             (AccessScope::Public, Some(tp)) => (
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM notes n
                  LEFT JOIN note_facets f ON f.note_id = n.id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE n.security_zone = 'public'
                    AND (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
                  ORDER BY n.updated_at DESC",
                 Some((tp.to_string(), format!("{tp}/%"))),
             ),
             (AccessScope::Public, None) => (
-                "SELECT id, rel_path, slug, title, security_zone, tree_path,
-                        note_type, maturity, author_type, author_id, word_count, updated_at
-                 FROM notes
-                 WHERE security_zone = 'public'
-                 ORDER BY updated_at DESC",
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
+                 FROM notes n
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                 WHERE n.security_zone = 'public'
+                 ORDER BY n.updated_at DESC",
                 None,
             ),
             (AccessScope::Owner | AccessScope::Agent { .. }, Some(tp)) => (
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM notes n
                  LEFT JOIN note_facets f ON f.note_id = n.id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
                  ORDER BY n.updated_at DESC",
                 Some((tp.to_string(), format!("{tp}/%"))),
             ),
             (AccessScope::Owner | AccessScope::Agent { .. }, None) => (
-                "SELECT id, rel_path, slug, title, security_zone, tree_path,
-                        note_type, maturity, author_type, author_id, word_count, updated_at
-                 FROM notes
-                 ORDER BY updated_at DESC",
+                "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
+                 FROM notes n
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                 ORDER BY n.updated_at DESC",
                 None,
             ),
         };
@@ -992,64 +1116,93 @@ impl BrainDb {
         }
     }
 
-    /// Batch-list note metadata records (with `tree_facets`, omitting `rendered_html` for speed)
-    /// without N+1 queries. Used by `GET /api/notes?limit=5000`.
+    /// Batch-list note metadata records (with `tree_facets`, `size_bytes`, `excerpt`, `backlink_count`,
+    /// omitting `rendered_html` for speed) without N+1 queries. Used by `GET /api/notes` and `GET /api/notes/recent`.
     pub fn list_note_records(
         &self,
         access: &AccessScope,
         tree_path: Option<&str>,
         zone_filter: Option<&str>,
+        sort: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> BrainResult<Vec<NoteRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
 
+        let order_clause = match sort.unwrap_or("updated").trim().to_ascii_lowercase().as_str() {
+            "name" | "title" | "name_asc" => "ORDER BY lower(n.title) ASC, n.title ASC",
+            "name_desc" | "title_desc" => "ORDER BY lower(n.title) DESC, n.title DESC",
+            "words" | "words_desc" => "ORDER BY n.word_count DESC, lower(n.title) ASC",
+            "backlinks" | "backlinks_desc" => "ORDER BY backlink_count DESC, lower(n.title) ASC",
+            _ => "ORDER BY n.updated_at DESC, lower(n.title) ASC",
+        };
+
         let (sql, pattern) = match (access, tree_path) {
             (AccessScope::Public, Some(tp)) => (
-                "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
-                        n.sync_seq, n.word_count, n.frontmatter_json, NULL AS rendered_html,
-                        n.created_at, n.updated_at
-                 FROM notes n
-                 LEFT JOIN note_facets f ON f.note_id = n.id
-                 WHERE n.security_zone = 'public'
-                   AND (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
-                 ORDER BY n.updated_at DESC",
+                format!(
+                    "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                            n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                            n.sync_seq, n.word_count, n.size_bytes, n.excerpt,
+                            COALESCE(bl.cnt, 0) AS backlink_count,
+                            n.frontmatter_json, NULL AS rendered_html,
+                            n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN note_facets f ON f.note_id = n.id
+                     LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                     WHERE n.security_zone = 'public'
+                       AND (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
+                     {order_clause}"
+                ),
                 Some((tp.to_string(), format!("{tp}/%"))),
             ),
             (AccessScope::Public, None) => (
-                "SELECT id, rel_path, slug, title, security_zone, tree_path,
-                        note_type, maturity, author_type, author_id, content_sha256,
-                        sync_seq, word_count, frontmatter_json, NULL AS rendered_html,
-                        created_at, updated_at
-                 FROM notes
-                 WHERE security_zone = 'public'
-                 ORDER BY updated_at DESC",
+                format!(
+                    "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                            n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                            n.sync_seq, n.word_count, n.size_bytes, n.excerpt,
+                            COALESCE(bl.cnt, 0) AS backlink_count,
+                            n.frontmatter_json, NULL AS rendered_html,
+                            n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                     WHERE n.security_zone = 'public'
+                     {order_clause}"
+                ),
                 None,
             ),
             (AccessScope::Owner | AccessScope::Agent { .. }, Some(tp)) => (
-                "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
-                        n.sync_seq, n.word_count, n.frontmatter_json, NULL AS rendered_html,
-                        n.created_at, n.updated_at
-                 FROM notes n
-                 LEFT JOIN note_facets f ON f.note_id = n.id
-                 WHERE (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
-                 ORDER BY n.updated_at DESC",
+                format!(
+                    "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                            n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                            n.sync_seq, n.word_count, n.size_bytes, n.excerpt,
+                            COALESCE(bl.cnt, 0) AS backlink_count,
+                            n.frontmatter_json, NULL AS rendered_html,
+                            n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN note_facets f ON f.note_id = n.id
+                     LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                     WHERE (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
+                     {order_clause}"
+                ),
                 Some((tp.to_string(), format!("{tp}/%"))),
             ),
             (AccessScope::Owner | AccessScope::Agent { .. }, None) => (
-                "SELECT id, rel_path, slug, title, security_zone, tree_path,
-                        note_type, maturity, author_type, author_id, content_sha256,
-                        sync_seq, word_count, frontmatter_json, NULL AS rendered_html,
-                        created_at, updated_at
-                 FROM notes
-                 ORDER BY updated_at DESC",
+                format!(
+                    "SELECT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                            n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                            n.sync_seq, n.word_count, n.size_bytes, n.excerpt,
+                            COALESCE(bl.cnt, 0) AS backlink_count,
+                            n.frontmatter_json, NULL AS rendered_html,
+                            n.created_at, n.updated_at
+                     FROM notes n
+                     LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                     {order_clause}"
+                ),
                 None,
             ),
         };
 
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<NoteRecord> = if let Some((exact, like)) = pattern {
             stmt.query_map(params![exact, like], row_to_note_record)?
                 .collect::<Result<Vec<_>, _>>()?
@@ -1099,17 +1252,21 @@ impl BrainDb {
         let sql = match access {
             AccessScope::Public => {
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM edges e
                  JOIN notes n ON n.id = e.source_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE e.target_id = ?1 AND n.security_zone = 'public'
                  ORDER BY n.title ASC"
             }
             _ => {
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM edges e
                  JOIN notes n ON n.id = e.source_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE e.target_id = ?1
                  ORDER BY n.title ASC"
             }
@@ -1133,17 +1290,21 @@ impl BrainDb {
         let sql = match access {
             AccessScope::Public => {
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM edges e
                  JOIN notes n ON n.id = e.target_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE e.source_id = ?1 AND n.security_zone = 'public'
                  ORDER BY n.title ASC"
             }
             _ => {
                 "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
-                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count, n.updated_at
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.word_count,
+                        n.size_bytes, n.excerpt, COALESCE(bl.cnt, 0) AS backlink_count, n.updated_at
                  FROM edges e
                  JOIN notes n ON n.id = e.target_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE e.source_id = ?1
                  ORDER BY n.title ASC"
             }
@@ -1535,15 +1696,20 @@ impl BrainDb {
     ) -> BrainResult<(Vec<FacetNoteRow>, Vec<AccessibleNoteRow>)> {
         let conn = self.conn.lock().expect("db mutex poisoned");
 
-        // All accessible notes (for total count + unclassified placement)
+        // All accessible notes (for total count + unclassified placement) with single-query backlink aggregation
         let notes_sql = match access {
             AccessScope::Public => {
-                "SELECT id, slug, title, rel_path, tree_path, maturity, note_type, security_zone
-                 FROM notes WHERE security_zone = 'public'"
+                "SELECT n.id, n.slug, n.title, n.rel_path, n.tree_path, n.maturity, n.note_type, n.security_zone,
+                        n.excerpt, n.word_count, COALESCE(bl.cnt, 0) AS backlink_count, n.size_bytes, n.updated_at
+                 FROM notes n
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+                 WHERE n.security_zone = 'public'"
             }
             _ => {
-                "SELECT id, slug, title, rel_path, tree_path, maturity, note_type, security_zone
-                 FROM notes"
+                "SELECT n.id, n.slug, n.title, n.rel_path, n.tree_path, n.maturity, n.note_type, n.security_zone,
+                        n.excerpt, n.word_count, COALESCE(bl.cnt, 0) AS backlink_count, n.size_bytes, n.updated_at
+                 FROM notes n
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id"
             }
         };
         let mut stmt = conn.prepare(notes_sql)?;
@@ -1559,6 +1725,11 @@ impl BrainDb {
                     maturity: r.get(5)?,
                     note_type: r.get(6)?,
                     security_zone: z_str.parse().unwrap_or(SecurityZone::Private),
+                    excerpt: r.get(8)?,
+                    word_count: r.get::<_, i64>(9)?.max(0) as usize,
+                    backlink_count: r.get::<_, i64>(10)?.max(0) as usize,
+                    size_bytes: r.get::<_, i64>(11)?.max(0) as usize,
+                    updated_at: r.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1571,16 +1742,20 @@ impl BrainDb {
         let facets_sql = match access {
             AccessScope::Public => {
                 "SELECT n.id, n.slug, n.title, n.rel_path, f.tree_path, f.is_primary,
-                        n.maturity, n.note_type, n.security_zone
+                        n.maturity, n.note_type, n.security_zone,
+                        n.excerpt, n.word_count, COALESCE(bl.cnt, 0) AS backlink_count, n.size_bytes, n.updated_at
                  FROM note_facets f
                  JOIN notes n ON n.id = f.note_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
                  WHERE n.security_zone = 'public'"
             }
             _ => {
                 "SELECT n.id, n.slug, n.title, n.rel_path, f.tree_path, f.is_primary,
-                        n.maturity, n.note_type, n.security_zone
+                        n.maturity, n.note_type, n.security_zone,
+                        n.excerpt, n.word_count, COALESCE(bl.cnt, 0) AS backlink_count, n.size_bytes, n.updated_at
                  FROM note_facets f
-                 JOIN notes n ON n.id = f.note_id"
+                 JOIN notes n ON n.id = f.note_id
+                 LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id"
             }
         };
         let mut fstmt = conn.prepare(facets_sql)?;
@@ -1597,6 +1772,11 @@ impl BrainDb {
                     maturity: r.get(6)?,
                     note_type: r.get(7)?,
                     security_zone: z_str.parse().unwrap_or(SecurityZone::Private),
+                    excerpt: r.get(9)?,
+                    word_count: r.get::<_, i64>(10)?.max(0) as usize,
+                    backlink_count: r.get::<_, i64>(11)?.max(0) as usize,
+                    size_bytes: r.get::<_, i64>(12)?.max(0) as usize,
+                    updated_at: r.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1619,6 +1799,11 @@ impl BrainDb {
         content_sha256: Option<&str>,
         actor: &str,
     ) -> BrainResult<i64> {
+        if crate::domain::zone::ZoneGatekeeper::is_trash_path(rel_path) {
+            return Err(BrainError::InvalidPath(format!(
+                "refusing to log trash path in sync_log: {rel_path}"
+            )));
+        }
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
@@ -2639,6 +2824,8 @@ impl BrainDb {
             [],
             |r| r.get(0),
         )?;
+        let trash_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM trashed_items", [], |r| r.get(0))?;
         let latest_sync_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_log", [], |r| r.get(0))?;
 
@@ -2650,9 +2837,188 @@ impl BrainDb {
             pending_triage: pending_triage as usize,
             open_proposals: open_proposals as usize,
             unresolved_conflicts: unresolved_conflicts as usize,
+            trash_count: trash_count.max(0) as usize,
             latest_sync_seq,
         })
     }
+
+    // --- Soft-Delete Trash Registry (ADR-0016 / ADR-0017) ---
+
+    pub fn insert_trashed_item(&self, item: &TrashedItemRecord) -> BrainResult<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            r#"
+            INSERT INTO trashed_items (
+                id, original_rel_path, trash_rel_path, title, reason,
+                size_bytes, word_count, content_sha256, deleted_at, expires_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+            params![
+                &item.id,
+                &item.original_rel_path,
+                &item.trash_rel_path,
+                &item.title,
+                &item.reason,
+                item.size_bytes as i64,
+                item.word_count as i64,
+                &item.content_sha256,
+                &item.deleted_at,
+                &item.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_trashed_items(&self) -> BrainResult<Vec<TrashedItemRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, original_rel_path, trash_rel_path, title, reason,
+                    size_bytes, word_count, content_sha256, deleted_at, expires_at
+             FROM trashed_items
+             ORDER BY deleted_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_trashed_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_trashed_item(&self, id: &str) -> BrainResult<Option<TrashedItemRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT id, original_rel_path, trash_rel_path, title, reason,
+                        size_bytes, word_count, content_sha256, deleted_at, expires_at
+                 FROM trashed_items
+                 WHERE id = ?1",
+                params![id],
+                row_to_trashed_item,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn delete_trashed_item(&self, id: &str) -> BrainResult<Option<TrashedItemRecord>> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let rec = tx
+            .query_row(
+                "SELECT id, original_rel_path, trash_rel_path, title, reason,
+                        size_bytes, word_count, content_sha256, deleted_at, expires_at
+                 FROM trashed_items
+                 WHERE id = ?1",
+                params![id],
+                row_to_trashed_item,
+            )
+            .optional()?;
+        if rec.is_some() {
+            tx.execute("DELETE FROM trashed_items WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    pub fn list_expired_trashed_items(&self) -> BrainResult<Vec<TrashedItemRecord>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, original_rel_path, trash_rel_path, title, reason,
+                    size_bytes, word_count, content_sha256, deleted_at, expires_at
+             FROM trashed_items
+             WHERE expires_at <= ?1
+             ORDER BY expires_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![&now], row_to_trashed_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn count_trashed_items(&self) -> BrainResult<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM trashed_items", [], |r| r.get(0))?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    /// Single-query load of all indexed notes with aggregated backlink and outlink counts
+    /// for the Automated Vault Hygiene Scanner (zero N+1 queries!).
+    pub fn load_hygiene_note_stats(&self) -> BrainResult<HashMap<String, NoteHygieneRow>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.rel_path, n.title, n.content_sha256, n.word_count, n.size_bytes,
+                    COALESCE(bl.cnt, 0) AS backlink_count,
+                    COALESCE(ol.cnt, 0) AS outlink_count,
+                    n.updated_at
+             FROM notes n
+             LEFT JOIN (SELECT target_id, COUNT(DISTINCT source_id) AS cnt FROM edges GROUP BY target_id) bl ON bl.target_id = n.id
+             LEFT JOIN (SELECT source_id, COUNT(DISTINCT target_id) AS cnt FROM edges GROUP BY source_id) ol ON ol.source_id = n.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(NoteHygieneRow {
+                    id: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    title: r.get(2)?,
+                    content_sha256: r.get(3)?,
+                    word_count: r.get::<_, i64>(4)?.max(0) as usize,
+                    size_bytes: r.get::<_, i64>(5)?.max(0) as usize,
+                    backlink_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    outlink_count: r.get::<_, i64>(7)?.max(0) as usize,
+                    updated_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            map.insert(row.rel_path.clone(), row);
+        }
+        Ok(map)
+    }
+
+    /// Fast single-note backlink count lookup by `rel_path`.
+    pub fn get_backlink_count_for_path(&self, rel_path: &str) -> BrainResult<usize> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let cnt: Option<i64> = conn
+            .query_row(
+                "SELECT (SELECT COUNT(DISTINCT e.source_id) FROM edges e WHERE e.target_id = n.id)
+                 FROM notes n WHERE n.rel_path = ?1",
+                params![rel_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(cnt.unwrap_or(0).max(0) as usize)
+    }
+}
+
+fn compute_days_remaining(expires_at: &str) -> i64 {
+    let Ok(exp) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+        return 0;
+    };
+    let diff = exp.with_timezone(&Utc) - Utc::now();
+    if diff.num_seconds() <= 0 {
+        0
+    } else {
+        // Ceil to remaining whole days (minimum 1 if still > 0s left)
+        ((diff.num_seconds() + 86_399) / 86_400).max(0)
+    }
+}
+
+fn row_to_trashed_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrashedItemRecord> {
+    let expires_at: String = r.get(9)?;
+    let days_remaining = compute_days_remaining(&expires_at);
+    Ok(TrashedItemRecord {
+        id: r.get(0)?,
+        original_rel_path: r.get(1)?,
+        trash_rel_path: r.get(2)?,
+        title: r.get(3)?,
+        reason: r.get(4)?,
+        size_bytes: r.get::<_, i64>(5)?.max(0) as usize,
+        word_count: r.get::<_, i64>(6)?.max(0) as usize,
+        content_sha256: r.get(7)?,
+        deleted_at: r.get(8)?,
+        expires_at,
+        days_remaining,
+    })
 }
 
 fn row_to_note_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteRecord> {
@@ -2672,10 +3038,13 @@ fn row_to_note_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteRecord> {
         content_sha256: r.get(10)?,
         sync_seq: r.get(11)?,
         word_count: r.get::<_, i64>(12)?.max(0) as usize,
-        frontmatter_json: r.get(13)?,
-        rendered_html: r.get(14)?,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        size_bytes: r.get::<_, i64>(13)?.max(0) as usize,
+        excerpt: r.get(14)?,
+        backlink_count: r.get::<_, i64>(15)?.max(0) as usize,
+        frontmatter_json: r.get(16)?,
+        rendered_html: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
     })
 }
 
@@ -2693,7 +3062,10 @@ fn row_to_note_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
         author_type: r.get(8)?,
         author_id: r.get(9)?,
         word_count: r.get::<_, i64>(10)?.max(0) as usize,
-        updated_at: r.get(11)?,
+        size_bytes: r.get::<_, i64>(11)?.max(0) as usize,
+        excerpt: r.get(12)?,
+        backlink_count: r.get::<_, i64>(13)?.max(0) as usize,
+        updated_at: r.get(14)?,
     })
 }
 

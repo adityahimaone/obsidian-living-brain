@@ -16,6 +16,8 @@ import {
 import {
   IconBot,
   IconCanvas,
+  IconClean,
+  IconColumns,
   IconFile,
   IconGraph,
   IconHome,
@@ -34,9 +36,11 @@ interface QuickAction {
 
 const QUICK_ACTIONS: QuickAction[] = [
   { id: 'home', label: 'Home / Dashboard', subtitle: 'Overview, Device Sync & Quick Capture', to: '/' },
+  { id: 'browse', label: 'Miller Columns Explorer', subtitle: 'Horizontal multi-column vault browser', to: '/browse' },
   { id: 'tree', label: 'Knowledge Tree Explorer', subtitle: 'Zoomable D3 horizontal & radial tree', to: '/tree' },
   { id: 'graph', label: 'Global Graph View', subtitle: '60 FPS interactive neighborhood graph', to: '/graph' },
   { id: 'canvas', label: 'Knowledge Tree Canvas', subtitle: 'JSON Canvas 1.0 viewer', to: '/canvas/knowledge-tree' },
+  { id: 'hygiene', label: 'Vault Hygiene & Trash Scanner', subtitle: 'Scan conflicts, stubs, duplicates, orphans & 30d Trash Bin', to: '/studio/hygiene', ownerOnly: true },
   { id: 'triage', label: 'Jev Triage Console', subtitle: 'Keyboard-driven inbox classification', to: '/studio/triage', ownerOnly: true },
   { id: 'agents', label: 'Agent Memory Inspector', subtitle: 'SSE stream, Staged Proposals, Git revert', to: '/studio/agents', ownerOnly: true },
   { id: 'conflicts', label: 'Conflict Fork Resolver', subtitle: 'Side-by-side merge for _conflicts/', to: '/studio/conflicts', ownerOnly: true },
@@ -249,9 +253,11 @@ export function CommandPalette() {
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
                       {act.id === 'home' && <IconHome size={14} />}
+                      {act.id === 'browse' && <IconColumns size={14} />}
                       {act.id === 'tree' && <IconTree size={14} />}
                       {act.id === 'graph' && <IconGraph size={14} />}
                       {act.id === 'canvas' && <IconCanvas size={14} />}
+                      {act.id === 'hygiene' && <IconClean size={14} />}
                       {act.id === 'triage' && <IconSpark size={14} />}
                       {act.id === 'agents' && <IconBot size={14} />}
                       {act.id === 'conflicts' && <IconFile size={14} />}

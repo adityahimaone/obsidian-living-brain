@@ -1,6 +1,6 @@
 # Domain Model — Obsidian Living Brain
 
-> Formal Domain-Driven Design (DDD) model derived from `/grill-with-docs` (ADRs `0001`–`0015`). All names strictly obey [glossary.md](glossary.md).
+> Formal Domain-Driven Design (DDD) model derived from `/grill-with-docs` v3 (ADRs `0001`–`0017`). All names strictly obey [glossary.md](glossary.md).
 
 ---
 
@@ -9,8 +9,9 @@
 ```mermaid
 flowchart LR
     subgraph Sync["1. Sync & Storage Context"]
-        CV["Canonical Vault (FS)"]
+        CV["Canonical Vault (FS + _system/_trash)"]
         SE["Native Sync Engine (WSS + sync_log)"]
+        TR["Soft-Delete Trash Bin (trashed_items + 30d Sweep)"]
         DEV["Device Telemetry (sync_devices + Tailscale Discovery)"]
         GH["Git Historian (On-Demand CLI)"]
     end
@@ -38,14 +39,17 @@ flowchart LR
         PROP["Staged Proposal Queue"]
     end
 
-    subgraph Portal["6. Living Brain Portal Context"]
-        WEB["brain-web (Embedded ViteJS + React)"]
+    subgraph Portal["6. Living Brain Portal & Hygiene Context"]
+        WEB["brain-web (3-Pane Master-Detail + /browse Miller Explorer)"]
+        HYG["Vault Hygiene Scanner (/studio/hygiene)"]
         PLUG["brain-companion (Obsidian Sync + Control)"]
     end
 
     PLUG <-->|"WSS delta / ?since=seq / status frames"| SE
     SE -->|"upsert progress"| DEV
     SE <-->|"atomic write / notify"| CV
+    TR <-->|"quarantine / restore / purge"| CV
+    TR -->|"WS delete / upsert delta"| SE
     DEV -->|"GET /api/devices + SSE"| WEB
     DEV -->|"GET /api/plugin/devices"| PLUG
     CV -->|"debounced git CLI"| GH
@@ -76,6 +80,10 @@ flowchart LR
 
     WEB <-->|"edit / approve"| PROP
     WEB <-->|"triage decision"| TRQ
+    WEB <-->|"bulk-trash / restore"| TR
+    HYG -->|"scan metadata (non-vault-only)"| IDX
+    HYG -.->|"optional Noul/Score"| JEV
+    HYG -->|"bulk-trash selected"| TR
     PLUG <-->|"Tailnet control API"| TRQ
     PLUG <-->|"Tailnet control API"| PROP
 ```
@@ -89,6 +97,7 @@ flowchart LR
   - **Identity:** `note_id` (stable UUIDv7 stored in YAML frontmatter `id:`; survives file renames and Jev folder moves!)
   - **Attributes:** `rel_path`, `content_sha256`, `sync_seq`, `raw_markdown`, `frontmatter`, `updated_at`, `last_actor` (`human:<device>` | `agent:<id>` | `jev` | `web`)
   - **Child Entity: `ConflictFork`** (`fork_path`, `base_sha256`, `losing_actor`, `created_at`, `resolved_at`)
+  - **Entity: `TrashedItem`** (`id`, `note_id`, `original_rel_path`, `trash_rel_path` (`_system/_trash/<ts>__<encoded-path>`), `title`, `content_sha256`, `word_count`, `size_bytes`, `backlinks_count`, `deleted_by`, `reason`, `deleted_at`, `expires_at` (`deleted_at + 30d`), `restored_at`, `purged_at`) — ADR-0016
   - **Entity: `SyncDevice`** (`device_id`, `device_name`, `platform`, `role` (`hub | client`), `tailnet_ip`, `last_sync_seq`, `head_seq`, `synced_files`, `total_files`, `progress_pct`, `state` (`synced | syncing | behind | offline | conflict`), `pending_ops`, `app_version`, `is_tailscale_online`, `is_ws_connected`, `last_seen_at`, `updated_at`) — ADR-0014
   - **Value Object: `RevisionSnapshot`** (Git commit SHA, actor signature, message, diff summary)
 - **Hard Invariants:**
@@ -96,6 +105,8 @@ flowchart LR
   2. **Zero Silent Overwrite:** On any `base_sha256` collision, the winning revision is preserved at `rel_path` (tie-breaker: `human > web > jev > agent`, else latest UTC) and the losing revision is **always** written to `_system/_conflicts/<slug>.<UTC>.<actor>.conflict.md`.
   3. **Derived State Purity:** Binary indexes (`/var/lib/brain/index.db`, vector stores, caches) MUST NEVER exist inside the Canonical Vault directory.
   4. **Non-Destructive Telemetry Merge (ADR-0014):** Periodic 30-second VPS `tailscale status --json` peer discovery enriches `tailnet_ip`, `is_tailscale_online`, and registers offline peers (with VPS Hub pinned at `100%` / `synced`), but MUST NEVER overwrite higher-precision live sync progress (`last_sync_seq`, `synced_files`, `progress_pct`, `state: syncing|conflict`) reported by an active `brain-companion` WebSocket session.
+  5. **Soft-Delete Sync Law (ADR-0016):** Online single (`DELETE /api/notes/:slug`) and bulk (`POST /api/notes/bulk-trash`) deletions MUST NEVER immediately unlink a note permanently. Instead, `braind` MUST atomically move the file to `_system/_trash/<ts>__<encoded-path>`, persist a `TrashedItem` with `expires_at = deleted_at + 30 days`, purge active index/graph/tree rows, append a `sync_log` `delete` op and broadcast a WebSocket `delete` delta to Mac/Windows/Android, and schedule an attributed Git commit. Restoring reverses the move, reindexes, and broadcasts a WebSocket `upsert` delta; permanent unlink occurs only via explicit Trash purge/empty or the automatic 30-day expiry sweep.
+  6. **Atomic Link-Preserving Rename (ADR-0016):** `PATCH /api/notes/:slug/rename` MUST validate against path traversal and `vault-only` prefixes, preserve frontmatter UUIDv7 `id:`, rewrite path-qualified wikilinks across active notes, broadcast a WebSocket `rename` delta, and commit to Git.
 
 ### Context 2: Security & Policy
 - **Aggregate Root: `ZonePolicy`**
@@ -147,6 +158,19 @@ flowchart LR
   1. Every agent-authored note MUST carry `author_type: agent`, `author_id`, `source_run`, `updated_at`, and `confidence` in YAML frontmatter.
   2. If the human edits `target_note_id` before a `StagedProposal` is approved (`current_sha256 != base_sha256`), the proposal transitions to `STALE` and requires conflict-aware rebase or re-generation—never blind patch application.
 
+### Context 6: Living Brain Portal & Vault Hygiene
+- **Value Object: `HygieneScanReport`** (ADR-0017)
+  - **Attributes:** `scanned_at`, `total_files_scanned`, `include_jev`, `summary_counts`, plus 4 categorized candidate lists:
+    - `sync_conflicts[]` (`*.sync-conflict-*`, `*.conflict.md`, `_conflicts/*`)
+    - `empty_untitled[]` (0-byte files, `Untitled*.md/.canvas/.base`, `< 15 words` stubs with `0` backlinks)
+    - `duplicates[]` (Exact `content_sha256` & same-normalized-title groups containing a recommended `keep_copy` ranked by backlinks → Disk Spine path → recency, plus `redundant_copies[]` with path, byte size, word count, backlink count, and `updated_at`)
+    - `stale_orphans[]` (`> 90 days` untouched, `0` incoming + `0` outgoing links, `< 80 words`, optionally enriched with `jev_trash_prob: Noul("is_low_value_trash")` and `jev_keep_value: Score("keep_value")`)
+  - **Per-Candidate Metadata:** `rel_path`, `category`, `size_bytes`, `word_count`, `backlinks_count`, `updated_at`, `recommended_precheck`, `warning_badge` (`⚠ N backlinks` when `backlinks_count > 0`)
+- **Hard Invariants:**
+  1. **Zero Auto-Precheck on Linked or Substantive Notes (ADR-0017):** `recommended_precheck` MUST ALWAYS be `false` for any note where `backlinks_count > 0` OR `word_count >= 150`.
+  2. **Vault-Only & Trash Exclusion (ADR-0017):** Hygiene scans and optional Jev trash scoring MUST strictly exclude `vault-only` paths and `_system/_trash/` quarantine files.
+  3. **Hierarchy-Only Primary Rail (ADR-0016):** Pane 1 of `brain-web` renders `Tree | Folders` hierarchy nodes only; leaf note lists live exclusively in the collapsible Pane 2 **Child File Sidebar** or the dedicated `/browse` **Miller Columns Explorer**.
+
 ---
 
 ## 3. Domain Events Backbone (Internal `braind` Event Bus)
@@ -163,3 +187,6 @@ All subsystems inside `braind` communicate asynchronously via typed in-process d
 | `AgentProposalSubmitted` | MCP Server / Local Agent API | Proposal Queue, Web Portal SSE, Obsidian Companion | Notifies owner of pending diff against human-authored note |
 | `AgentProposalApproved` | Web Agent Inspector / Obsidian Companion | Canonical Vault, Native Sync Engine, Git Historian | Applies unified diff atomically, broadcasts delta to devices, commits with `agent(<id>)+approved-by(owner)` |
 | `DeviceSyncUpdated` (`device_sync_updated`) | Native Sync Engine / Tailscale Peer Discovery | `sync_devices` SQLite Table, Web Portal SSE (`/api/events`) | Updates device sync progress (`%`, `last_sync_seq / head_seq`, `state`, online status) and streams live telemetry to Sidebar & Dashboard |
+| `NoteRenamed` | Web CRUD API (`PATCH /api/notes/:slug/rename`) | Canonical Vault, Indexer, Native Sync Engine, Git Historian | Atomically moves file preserving `id:`, rewrites path-qualified wikilinks, broadcasts WS `rename` delta, commits to Git |
+| `NoteTrashed` | Web CRUD API (`DELETE /api/notes/:slug`, `POST /api/notes/bulk-trash`) | Soft-Delete Trash Bin, Indexer, Native Sync Engine, Git Historian, Web SSE | Quarantines file in `_system/_trash/`, inserts 30-day `trashed_items` row, purges active index/graph/tree, broadcasts WS `delete` delta, commits to Git |
+| `NoteRestored` | Trash Bin API (`POST /api/studio/trash/:id/restore`) | Canonical Vault, Indexer, Native Sync Engine, Git Historian, Web SSE | Moves file out of `_system/_trash/` to `original_rel_path`, reindexes OFM/FTS5/Graph/Tree, broadcasts WS `upsert` delta, commits to Git |

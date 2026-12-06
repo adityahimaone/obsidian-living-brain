@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::db::{AccessScope, BrainDb, NoteUpsert};
+use crate::db::{AccessScope, BrainDb, NoteRecord, NoteUpsert, TrashedItemRecord};
 use crate::domain::Actor;
 use crate::domain::frontmatter::{
     derive_slug, ensure_uuidv7, parse_frontmatter, serialize_document,
@@ -48,6 +48,29 @@ pub struct ReindexStats {
     pub edges_resolved: usize,
     pub pruned_stale: usize,
     pub security_alerts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoftDeleteOutcome {
+    pub trashed_item: TrashedItemRecord,
+    pub sync_seq: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    pub id: String,
+    pub restored_rel_path: String,
+    pub sync_seq: i64,
+    pub note: Option<NoteRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameOutcome {
+    pub old_rel_path: String,
+    pub new_rel_path: String,
+    pub sync_seq: i64,
+    pub rewritten_links_count: usize,
+    pub note: Option<NoteRecord>,
 }
 
 #[derive(Clone)]
@@ -135,9 +158,14 @@ impl SyncStore {
     pub fn write_note_atomic(&self, req: WriteRequest) -> BrainResult<WriteOutcome> {
         let rel_path = Self::sanitize_rel_path(&req.rel_path)?;
 
-        // 1. Hard block vault-only paths before touching disk or SQLite
+        // 1. Hard block vault-only and trash paths before touching disk or SQLite
         if ZoneGatekeeper::is_vault_only_path(&rel_path) {
             return Err(BrainError::VaultOnlyBlocked(rel_path));
+        }
+        if ZoneGatekeeper::is_trash_path(&rel_path) {
+            return Err(BrainError::InvalidPath(format!(
+                "direct writes into _system/_trash/ are prohibited: {rel_path}"
+            )));
         }
 
         let is_markdown = rel_path.ends_with(".md");
@@ -311,13 +339,272 @@ impl SyncStore {
         }
     }
 
-    /// Link-preserving move/rename inside the Canonical Vault.
-    pub fn rename_note(
+    /// Soft-delete ANY non-vault-only, non-protected vault file into `_system/_trash/` (30-day retention).
+    /// Moves file atomically, inserts into `trashed_items`, removes from active SQLite tables if indexed,
+    /// and appends `op = 'delete'` to `sync_log` so connected devices cleanly drop the active file.
+    pub fn soft_delete_path(
+        &self,
+        rel_path: &str,
+        actor: &Actor,
+        reason: &str,
+    ) -> BrainResult<SoftDeleteOutcome> {
+        let clean = Self::sanitize_rel_path(rel_path)?;
+        if ZoneGatekeeper::is_vault_only_path(&clean) {
+            return Err(BrainError::VaultOnlyBlocked(clean));
+        }
+        if ZoneGatekeeper::is_protected_system_path(&clean, true) {
+            return Err(BrainError::InvalidPath(format!(
+                "cannot trash protected system path: {clean}"
+            )));
+        }
+
+        let abs = self.vault_dir.join(&clean);
+        if !abs.exists() || !abs.is_file() {
+            return Err(BrainError::NotFound(clean));
+        }
+
+        let raw_bytes = fs::read(&abs)?;
+        let size_bytes = raw_bytes.len();
+        let content_sha256 = sha256_hex(&raw_bytes);
+
+        let existing_note = self.db.get_note_by_path(&clean, &AccessScope::Owner)?;
+        let (title, word_count) = if let Some(ref note) = existing_note {
+            (note.title.clone(), note.word_count)
+        } else if clean.ends_with(".md")
+            && let Ok(text) = String::from_utf8(raw_bytes.clone())
+        {
+            let parsed = parse_frontmatter(&text);
+            let fallback_title = clean
+                .rsplit('/')
+                .next()
+                .unwrap_or(&clean)
+                .strip_suffix(".md")
+                .unwrap_or(&clean);
+            let ofm = parse_ofm(
+                &parsed.body,
+                parsed.frontmatter.title.as_deref(),
+                fallback_title,
+                &parsed.frontmatter.tags,
+            );
+            (ofm.title, ofm.word_count)
+        } else {
+            let fname = clean.rsplit('/').next().unwrap_or(&clean);
+            let stem = fname
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fname);
+            (stem.to_string(), 0)
+        };
+
+        let now = Utc::now();
+        let epoch_ms = now.timestamp_millis();
+        let encoded_name = encode_trash_filename(&clean);
+        let trash_dir = self.vault_dir.join("_system/_trash");
+        fs::create_dir_all(&trash_dir)?;
+
+        let mut trash_rel_path = format!("_system/_trash/{epoch_ms}__{encoded_name}");
+        let mut trash_abs = self.vault_dir.join(&trash_rel_path);
+        if trash_abs.exists() {
+            let short = &Uuid::now_v7().to_string()[..8];
+            trash_rel_path = format!("_system/_trash/{epoch_ms}_{short}__{encoded_name}");
+            trash_abs = self.vault_dir.join(&trash_rel_path);
+        }
+
+        move_file_atomic(&abs, &trash_abs)?;
+
+        let id = Uuid::now_v7().to_string();
+        let deleted_at = now.to_rfc3339();
+        let expires_at = (now + chrono::Duration::days(30)).to_rfc3339();
+        let clean_reason = {
+            let r = reason.trim();
+            if r.is_empty() { "manual" } else { r }.to_string()
+        };
+
+        let trashed_item = TrashedItemRecord {
+            id,
+            original_rel_path: clean.clone(),
+            trash_rel_path,
+            title,
+            reason: clean_reason,
+            size_bytes,
+            word_count,
+            content_sha256: Some(content_sha256),
+            deleted_at,
+            expires_at,
+            days_remaining: 30,
+        };
+
+        self.db.insert_trashed_item(&trashed_item)?;
+        let _ = self.db.delete_note_by_path(&clean)?;
+
+        let sync_seq = self
+            .db
+            .append_sync_log(&clean, "delete", None, None, &actor.as_tag())?;
+
+        Ok(SoftDeleteOutcome {
+            trashed_item,
+            sync_seq,
+        })
+    }
+
+    /// Restore a quarantined item from `_system/_trash/` back to `original_rel_path` (disambiguating
+    /// safely if another file now occupies that path), reindex if `.md`, and append `op = 'upsert'` to `sync_log`.
+    pub fn restore_trashed_item(&self, id: &str, actor: &Actor) -> BrainResult<RestoreOutcome> {
+        let item = self
+            .db
+            .get_trashed_item(id)?
+            .ok_or_else(|| BrainError::NotFound(format!("trashed item {id}")))?;
+
+        if !ZoneGatekeeper::is_trash_path(&item.trash_rel_path) {
+            return Err(BrainError::InvalidPath(item.trash_rel_path));
+        }
+
+        let trash_abs = self.vault_dir.join(&item.trash_rel_path);
+        if !trash_abs.exists() || !trash_abs.is_file() {
+            return Err(BrainError::NotFound(item.trash_rel_path));
+        }
+
+        let orig_clean = Self::sanitize_rel_path(&item.original_rel_path)?;
+        if ZoneGatekeeper::is_vault_only_path(&orig_clean) {
+            return Err(BrainError::VaultOnlyBlocked(orig_clean));
+        }
+        if ZoneGatekeeper::is_protected_system_path(&orig_clean, true) {
+            return Err(BrainError::InvalidPath(format!(
+                "cannot restore into protected path: {orig_clean}"
+            )));
+        }
+
+        let target_rel = self.resolve_non_clobbering_restore_path(&orig_clean);
+        let target_abs = self.vault_dir.join(&target_rel);
+        if let Some(parent) = target_abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        move_file_atomic(&trash_abs, &target_abs)?;
+        let _ = self.db.delete_trashed_item(id)?;
+
+        let bytes = fs::read(&target_abs)?;
+        let sha = sha256_hex(&bytes);
+        let sync_seq = self.db.append_sync_log(
+            &target_rel,
+            "upsert",
+            None,
+            Some(&sha),
+            &actor.as_tag(),
+        )?;
+
+        let mut restored_note = None;
+        if target_rel.ends_with(".md")
+            && !target_rel.starts_with("_system/_conflicts/")
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let _ = self.index_markdown_content(&target_rel, &text, sync_seq, actor)?;
+            restored_note = self.db.get_note_by_path(&target_rel, &AccessScope::Owner)?;
+        }
+
+        Ok(RestoreOutcome {
+            id: item.id,
+            restored_rel_path: target_rel,
+            sync_seq,
+            note: restored_note,
+        })
+    }
+
+    /// Permanently delete a single quarantined file under `_system/_trash/` and remove its DB row.
+    pub fn purge_trashed_item(&self, id: &str) -> BrainResult<TrashedItemRecord> {
+        let item = self
+            .db
+            .get_trashed_item(id)?
+            .ok_or_else(|| BrainError::NotFound(format!("trashed item {id}")))?;
+        if !ZoneGatekeeper::is_trash_path(&item.trash_rel_path) {
+            return Err(BrainError::InvalidPath(item.trash_rel_path));
+        }
+        let trash_abs = self.vault_dir.join(&item.trash_rel_path);
+        if trash_abs.exists() && trash_abs.is_file() {
+            fs::remove_file(&trash_abs)?;
+        }
+        let _ = self.db.delete_trashed_item(id)?;
+        Ok(item)
+    }
+
+    /// Permanently purge every item currently in `_system/_trash/` and clear `trashed_items`.
+    pub fn empty_trash(&self) -> BrainResult<(usize, usize)> {
+        let items = self.db.list_trashed_items()?;
+        let mut purged_count = 0usize;
+        let mut freed_bytes = 0usize;
+        for item in items {
+            if ZoneGatekeeper::is_trash_path(&item.trash_rel_path) {
+                let trash_abs = self.vault_dir.join(&item.trash_rel_path);
+                if trash_abs.exists() && trash_abs.is_file() {
+                    let _ = fs::remove_file(&trash_abs);
+                }
+            }
+            let _ = self.db.delete_trashed_item(&item.id)?;
+            purged_count += 1;
+            freed_bytes += item.size_bytes;
+        }
+        Ok((purged_count, freed_bytes))
+    }
+
+    /// Automatically purge all trashed items whose 30-day `expires_at` timestamp has elapsed.
+    pub fn sweep_expired_trash(&self) -> BrainResult<usize> {
+        let expired = self.db.list_expired_trashed_items()?;
+        let mut purged = 0usize;
+        for item in expired {
+            if ZoneGatekeeper::is_trash_path(&item.trash_rel_path) {
+                let trash_abs = self.vault_dir.join(&item.trash_rel_path);
+                if trash_abs.exists() && trash_abs.is_file() {
+                    let _ = fs::remove_file(&trash_abs);
+                }
+            }
+            let _ = self.db.delete_trashed_item(&item.id)?;
+            purged += 1;
+        }
+        Ok(purged)
+    }
+
+    fn resolve_non_clobbering_restore_path(&self, orig_clean: &str) -> String {
+        if !self.vault_dir.join(orig_clean).exists() {
+            return orig_clean.to_string();
+        }
+        let (dir_prefix, file_name) = match orig_clean.rsplit_once('/') {
+            Some((d, f)) => (Some(d), f),
+            None => (None, orig_clean),
+        };
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        };
+        for idx in 1..=9999 {
+            let suffix = if idx == 1 {
+                " (restored)".to_string()
+            } else {
+                format!(" (restored {idx})")
+            };
+            let candidate_name = match ext {
+                Some(e) => format!("{stem}{suffix}.{e}"),
+                None => format!("{stem}{suffix}"),
+            };
+            let candidate = match dir_prefix {
+                Some(d) => format!("{d}/{candidate_name}"),
+                None => candidate_name,
+            };
+            if !self.vault_dir.join(&candidate).exists() {
+                return candidate;
+            }
+        }
+        format!("{orig_clean}.{}", Uuid::now_v7())
+    }
+
+    /// Link-preserving atomic move/rename inside the Canonical Vault with full validation,
+    /// collision rejection, wikilink rewriting, SQLite reindexing, and `sync_log` `rename` op.
+    pub fn rename_or_move_note(
         &self,
         old_rel_path: &str,
         new_rel_path: &str,
         actor: &Actor,
-    ) -> BrainResult<i64> {
+    ) -> BrainResult<RenameOutcome> {
         let old_clean = Self::sanitize_rel_path(old_rel_path)?;
         let new_clean = Self::sanitize_rel_path(new_rel_path)?;
         if ZoneGatekeeper::is_vault_only_path(&old_clean)
@@ -325,23 +612,46 @@ impl SyncStore {
         {
             return Err(BrainError::VaultOnlyBlocked(new_clean));
         }
+        if ZoneGatekeeper::is_protected_system_path(&old_clean, false)
+            || ZoneGatekeeper::is_protected_system_path(&new_clean, false)
+        {
+            return Err(BrainError::InvalidPath(format!(
+                "cannot rename/move protected system path: {new_clean}"
+            )));
+        }
+
         if old_clean == new_clean {
-            return self.db.latest_sync_seq();
+            let seq = self.db.latest_sync_seq()?;
+            let note = self.db.get_note_by_path(&new_clean, &AccessScope::Owner)?;
+            return Ok(RenameOutcome {
+                old_rel_path: old_clean,
+                new_rel_path: new_clean,
+                sync_seq: seq,
+                rewritten_links_count: 0,
+                note,
+            });
         }
 
         let old_abs = self.vault_dir.join(&old_clean);
         let new_abs = self.vault_dir.join(&new_clean);
-        if !old_abs.exists() {
+        if !old_abs.exists() || !old_abs.is_file() {
             return Err(BrainError::NotFound(old_clean));
+        }
+        if new_abs.exists() {
+            return Err(BrainError::Conflict(format!(
+                "destination path already exists: {new_clean}"
+            )));
         }
         if let Some(parent) = new_abs.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let content = fs::read_to_string(&old_abs)?;
-        fs::rename(&old_abs, &new_abs)?;
+        let existing_old_note = self.db.get_note_by_path(&old_clean, &AccessScope::Owner)?;
+        let raw_bytes = fs::read(&old_abs)?;
+        move_file_atomic(&old_abs, &new_abs)?;
 
         // Update any path-qualified wikilinks across other Markdown notes in the vault
+        let mut rewritten_links_count = 0usize;
         if old_clean.ends_with(".md") && new_clean.ends_with(".md") {
             let all_paths = self.db.list_all_rel_paths()?;
             for other_rel in all_paths {
@@ -353,6 +663,7 @@ impl SyncStore {
                     let rewritten =
                         rewrite_path_qualified_wikilinks(&other_content, &old_clean, &new_clean);
                     if rewritten != other_content {
+                        rewritten_links_count += 1;
                         let _ = write_file_atomic_raw(&other_abs, rewritten.as_bytes());
                         let sha = sha256_hex(rewritten.as_bytes());
                         if let Ok(seq) = self.db.append_sync_log(
@@ -369,7 +680,7 @@ impl SyncStore {
             }
         }
 
-        let sha = sha256_hex(content.as_bytes());
+        let sha = sha256_hex(&raw_bytes);
         let seq = self.db.append_sync_log(
             &new_clean,
             "rename",
@@ -378,13 +689,45 @@ impl SyncStore {
             &actor.as_tag(),
         )?;
 
-        if new_clean.ends_with(".md") {
+        let mut updated_note = None;
+        if new_clean.ends_with(".md")
+            && let Ok(content) = String::from_utf8(raw_bytes)
+        {
+            // Ensure no stale DB row stays behind at `old_clean` if frontmatter had no `id:`
+            let parsed_check = parse_frontmatter(&content);
+            let fm_has_id = parsed_check
+                .frontmatter
+                .id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !fm_has_id && existing_old_note.is_some() {
+                let _ = self.db.delete_note_by_path(&old_clean)?;
+            }
             let _ = self.index_markdown_content(&new_clean, &content, seq, actor)?;
+            updated_note = self.db.get_note_by_path(&new_clean, &AccessScope::Owner)?;
         } else {
             let _ = self.db.delete_note_by_path(&old_clean)?;
         }
 
-        Ok(seq)
+        Ok(RenameOutcome {
+            old_rel_path: old_clean,
+            new_rel_path: new_clean,
+            sync_seq: seq,
+            rewritten_links_count,
+            note: updated_note,
+        })
+    }
+
+    /// Link-preserving move/rename inside the Canonical Vault (returns `sync_seq`).
+    pub fn rename_note(
+        &self,
+        old_rel_path: &str,
+        new_rel_path: &str,
+        actor: &Actor,
+    ) -> BrainResult<i64> {
+        let outcome = self.rename_or_move_note(old_rel_path, new_rel_path, actor)?;
+        Ok(outcome.sync_seq)
     }
 
     /// Index a single file already present on disk (used by FS watcher and `reindex_vault`).
@@ -590,6 +933,8 @@ impl SyncStore {
             parsed_doc.frontmatter.tree_path.as_deref(),
             rel_path,
         );
+        let excerpt = build_clean_excerpt(&ofm.plain_text, &ofm.title, 140);
+        let size_bytes = raw.len();
 
         let upsert = NoteUpsert {
             id: note_id.clone(),
@@ -606,6 +951,8 @@ impl SyncStore {
             content_sha256: sha,
             sync_seq,
             word_count: ofm.word_count,
+            size_bytes,
+            excerpt,
             frontmatter_json,
             rendered_html: ofm.rendered_html,
             tags_text,
@@ -862,5 +1209,80 @@ fn yaml_value_to_json(val: &serde_yaml::Value) -> serde_json::Value {
             serde_json::Value::Object(obj)
         }
         serde_yaml::Value::Tagged(tagged) => yaml_value_to_json(&tagged.value),
+    }
+}
+
+/// Extract a clean ~140-character prose excerpt from non-frontmatter plain text,
+/// collapsing whitespace and avoiding repeating the note title at the start.
+pub fn build_clean_excerpt(plain_text: &str, title: &str, max_chars: usize) -> String {
+    let collapsed: String = plain_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed_title = title.trim();
+    let stripped = if !trimmed_title.is_empty()
+        && collapsed.len() > trimmed_title.len()
+        && collapsed[..trimmed_title.len()].eq_ignore_ascii_case(trimmed_title)
+    {
+        collapsed[trimmed_title.len()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—' | '–' | '|'))
+            .trim()
+    } else {
+        collapsed.trim()
+    };
+
+    let source = if stripped.is_empty() {
+        collapsed.trim()
+    } else {
+        stripped
+    };
+
+    let char_count = source.chars().count();
+    if char_count <= max_chars {
+        return source.to_string();
+    }
+
+    let truncated: String = source.chars().take(max_chars).collect();
+    let clean = match truncated.rfind(char::is_whitespace) {
+        Some(idx) if idx >= max_chars / 2 => truncated[..idx].trim_end(),
+        _ => truncated.trim_end(),
+    };
+    format!("{clean}…")
+}
+
+/// Safely encode a relative vault path into a single flat filename inside `_system/_trash/`.
+pub fn encode_trash_filename(rel_path: &str) -> String {
+    let mut out = String::with_capacity(rel_path.len() + 16);
+    for ch in rel_path.chars() {
+        match ch {
+            '/' => out.push_str("%2F"),
+            '\\' => out.push_str("%5C"),
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
+            c if c.is_control() => out.push('_'),
+            c => out.push(c),
+        }
+    }
+    // Guard against OS 255-byte filename limits for deeply nested paths
+    if out.len() > 200 {
+        let hash = &sha256_hex(rel_path.as_bytes())[..12];
+        let tail: String = out.chars().rev().take(160).collect::<String>().chars().rev().collect();
+        format!("{hash}__{tail}")
+    } else {
+        out
+    }
+}
+
+/// Atomically move a file (using `fs::rename` with cross-device copy+sync+remove fallback).
+fn move_file_atomic(src: &Path, dst: &Path) -> BrainResult<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let bytes = fs::read(src)?;
+            write_file_atomic_raw(dst, &bytes)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
     }
 }

@@ -11,21 +11,25 @@ import { Link, useRouter } from '@/lib/router';
 import type { NoteDetail } from '@/types/brain';
 import { LocalMiniGraph } from '@/components/LocalMiniGraph';
 import { useLazyNoteEnhancers } from '@/components/LazyNoteEnhancers';
+import { MoveNoteDialog, RenameNoteDialog, TrashNoteDialog } from '@/components/NoteActionModals';
 import {
   IconBot,
   IconEdit,
+  IconFolderMove,
   IconGlobe,
   IconLock,
+  IconRename,
   IconSave,
   IconSpark,
+  IconTrash,
   IconX,
 } from '@/components/Icons';
 
 const CodeMirrorEditor = lazy(() => import('@/components/CodeMirrorEditor'));
 
 export function NotePage({ slug }: { slug: string }) {
-  const { auth, theme, dataVersion, pushToast, bumpDataVersion } = useBrain();
-  const { navigate, ssrNote, clearSsrNote } = useRouter();
+  const { auth, theme, dataVersion, pushToast, bumpDataVersion, refreshTrashCount } = useBrain();
+  const { navigate, search, ssrNote, clearSsrNote } = useRouter();
   const [note, setNote] = useState<NoteDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
@@ -36,6 +40,10 @@ export function NotePage({ slug }: { slug: string }) {
   const [saving, setSaving] = useState(false);
   const [classifying, setClassifying] = useState(false);
   const [zoneBusy, setZoneBusy] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashBusy, setTrashBusy] = useState(false);
 
   const proseRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
@@ -48,12 +56,14 @@ export function NotePage({ slug }: { slug: string }) {
     setEditing(false);
     if (!matchingSsr) setLoading(true);
 
+    const wantsEdit = new URLSearchParams(search).get('edit') === '1';
     brainApi
       .getNote(slug)
       .then((data) => {
         if (cancelled) return;
         setNote(data);
         setDraft(data.raw_markdown ?? '');
+        if (wantsEdit && auth.is_owner) setEditing(true);
         document.title = `${data.title} — Living Brain`;
         if (matchingSsr) clearSsrNote();
       })
@@ -100,7 +110,14 @@ export function NotePage({ slug }: { slug: string }) {
         navigate(`/n/${encodeURIComponent(dataSlug)}`);
         return;
       }
-      if (href.startsWith('/n/') || href.startsWith('/tree') || href.startsWith('/graph') || href.startsWith('/canvas/')) {
+      if (
+        href.startsWith('/n/') ||
+        href.startsWith('/browse') ||
+        href.startsWith('/tree') ||
+        href.startsWith('/graph') ||
+        href.startsWith('/canvas/') ||
+        href.startsWith('/studio/')
+      ) {
         e.preventDefault();
         navigate(href);
       }
@@ -216,6 +233,59 @@ export function NotePage({ slug }: { slug: string }) {
     }
   };
 
+  const handleTrashNote = async () => {
+    if (!note || trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const res = await brainApi.trashNote(note.slug, 'manual');
+      const trashId = res.trashed_item?.id;
+      const originalTitle = note.title;
+      setTrashOpen(false);
+      bumpDataVersion();
+      void refreshTrashCount();
+      navigate('/');
+      pushToast({
+        kind: 'info',
+        title: 'Moved to Trash',
+        detail: `${originalTitle} (recoverable for 30 days).`,
+        action: trashId
+          ? {
+              label: 'Undo',
+              onClick: async () => {
+                try {
+                  const restored = await brainApi.restoreTrashedItem(trashId);
+                  bumpDataVersion();
+                  void refreshTrashCount();
+                  pushToast({
+                    kind: 'success',
+                    title: 'Restored from Trash',
+                    detail: restored.restored_rel_path || originalTitle,
+                  });
+                  if (restored.note?.slug) {
+                    navigate(`/n/${encodeURIComponent(restored.note.slug)}`);
+                  }
+                } catch (err) {
+                  pushToast({
+                    kind: 'error',
+                    title: 'Undo failed',
+                    detail: err instanceof Error ? err.message : 'Unable to restore note',
+                  });
+                }
+              },
+            }
+          : undefined,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Trash failed',
+        detail: err instanceof Error ? err.message : 'Unable to move note to Trash',
+      });
+    } finally {
+      setTrashBusy(false);
+    }
+  };
+
   if (notFound) {
     return (
       <div className="page-wrap">
@@ -279,6 +349,36 @@ export function NotePage({ slug }: { slug: string }) {
                 >
                   <IconSpark size={13} />
                   <span>{classifying ? 'Classifying...' : 'Classify with Jev'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setRenameOpen(true)}
+                  title="Rename note and rewrite wikilinks"
+                >
+                  <IconRename size={13} />
+                  <span>Rename</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setMoveOpen(true)}
+                  title="Move note to another folder"
+                >
+                  <IconFolderMove size={13} />
+                  <span>Move</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => setTrashOpen(true)}
+                  title="Move note to 30-day Trash Bin"
+                >
+                  <IconTrash size={13} />
+                  <span>Trash</span>
                 </button>
 
                 {editing ? (
@@ -513,6 +613,42 @@ export function NotePage({ slug }: { slug: string }) {
             </div>
           )}
         </aside>
+      )}
+      {note && auth.is_owner && (
+        <>
+          <RenameNoteDialog
+            open={renameOpen}
+            onOpenChange={setRenameOpen}
+            slug={note.slug}
+            currentRelPath={note.rel_path}
+            currentTitle={note.title}
+            onRenamed={(res) => {
+              if (res.slug && res.slug !== note.slug) {
+                navigate(`/n/${encodeURIComponent(res.slug)}`, { replace: true });
+              }
+            }}
+          />
+          <MoveNoteDialog
+            open={moveOpen}
+            onOpenChange={setMoveOpen}
+            mode="single"
+            singleTarget={{ slug: note.slug, relPath: note.rel_path, title: note.title }}
+            onMoved={(res) => {
+              if (res.newSlug && res.newSlug !== note.slug) {
+                navigate(`/n/${encodeURIComponent(res.newSlug)}`, { replace: true });
+              }
+            }}
+          />
+          <TrashNoteDialog
+            open={trashOpen}
+            onOpenChange={setTrashOpen}
+            title={note.title}
+            relPath={note.rel_path}
+            backlinkCount={note.backlinks.length}
+            busy={trashBusy}
+            onConfirm={handleTrashNote}
+          />
+        </>
       )}
     </div>
   );

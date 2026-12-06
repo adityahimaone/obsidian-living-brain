@@ -86,6 +86,13 @@ pub struct JevFeedbackEntry {
     pub confidence: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JevHygieneScore {
+    pub is_low_value_trash: f64,
+    pub keep_value: f64,
+    pub is_mock: bool,
+}
+
 #[derive(Clone)]
 pub struct JevClient {
     api_key: Option<String>,
@@ -354,6 +361,113 @@ impl JevClient {
             judgment,
             JevDecision::QueuedForTriage { triage_id, reason },
         ))
+    }
+
+    /// Score a stale orphan candidate for the Vault Hygiene Scanner using
+    /// `Noul("is_low_value_trash")` + `Score("keep_value")` (with deterministic local fallback).
+    pub async fn score_hygiene_orphan(
+        &self,
+        title: &str,
+        body: &str,
+        word_count: usize,
+        days_stale: i64,
+    ) -> JevHygieneScore {
+        if let Some(ref api_key) = self.api_key {
+            let excerpt = build_jev_excerpt(title, &[], body, 1500);
+            let payload = serde_json::json!({
+                "context": excerpt,
+                "tasks": [
+                    {
+                        "key": "is_low_value_trash",
+                        "primitive": "noul",
+                        "question": "Is this stale unlinked note disposable low-value scratch, stub, or clutter safe to move to Trash?"
+                    },
+                    {
+                        "key": "keep_value",
+                        "primitive": "score",
+                        "min": 1,
+                        "max": 5,
+                        "question": "Rate this note's long-term knowledge retention value from 1 (disposable scratch) to 5 (valuable evergreen reference to keep)."
+                    }
+                ]
+            });
+
+            if let Ok(resp) = self
+                .http
+                .post(&self.api_url)
+                .bearer_auth(api_key)
+                .json(&payload)
+                .send()
+                .await
+                && let Ok(ok_resp) = resp.error_for_status()
+                && let Ok(json) = ok_resp.json::<serde_json::Value>().await
+            {
+                let results = json.get("results").unwrap_or(&json);
+                let trash_prob = results
+                    .get("is_low_value_trash")
+                    .and_then(|v| v.get("probability").or(Some(v)))
+                    .and_then(|v| v.as_f64());
+                let keep_val = results
+                    .get("keep_value")
+                    .and_then(|v| v.get("mean").or_else(|| v.get("score")).or(Some(v)))
+                    .and_then(|v| v.as_f64());
+                if let (Some(tp), Some(kv)) = (trash_prob, keep_val) {
+                    return JevHygieneScore {
+                        is_low_value_trash: (tp.clamp(0.0, 1.0) * 100.0).round() / 100.0,
+                        keep_value: (kv.clamp(1.0, 5.0) * 100.0).round() / 100.0,
+                        is_mock: false,
+                    };
+                }
+            }
+        }
+
+        heuristic_hygiene_score(title, body, word_count, days_stale)
+    }
+}
+
+/// Deterministic offline heuristic scorer for stale orphan notes (`Noul` + `Score` approximation).
+pub fn heuristic_hygiene_score(
+    title: &str,
+    body: &str,
+    word_count: usize,
+    days_stale: i64,
+) -> JevHygieneScore {
+    let lower_title = title.to_ascii_lowercase();
+    let lower_body = body.to_ascii_lowercase();
+
+    let mut trash_prob: f64 = 0.45;
+    if word_count < 20 {
+        trash_prob += 0.30;
+    } else if word_count < 45 {
+        trash_prob += 0.16;
+    } else if word_count >= 65 {
+        trash_prob -= 0.10;
+    }
+
+    if days_stale > 180 {
+        trash_prob += 0.12;
+    } else if days_stale > 120 {
+        trash_prob += 0.06;
+    }
+
+    let disposable_hints = [
+        "untitled", "scratch", "draft", "temp", "tmp", "test", "todo", "quick", "copy", "old",
+    ];
+    if disposable_hints.iter().any(|h| lower_title.contains(h)) {
+        trash_prob += 0.18;
+    }
+
+    if body.contains("## ") || body.contains("```") || lower_body.contains("http") {
+        trash_prob -= 0.18;
+    }
+
+    let clamped_trash = (trash_prob.clamp(0.05, 0.96) * 100.0).round() / 100.0;
+    let keep_value = (((1.0 - clamped_trash) * 4.0 + 1.0).clamp(1.0, 5.0) * 100.0).round() / 100.0;
+
+    JevHygieneScore {
+        is_low_value_trash: clamped_trash,
+        keep_value,
+        is_mock: true,
     }
 }
 

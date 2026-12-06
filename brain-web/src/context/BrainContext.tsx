@@ -12,11 +12,17 @@ import type {
 export type ThemeMode = 'light' | 'dark';
 export type SseStatus = 'live' | 'connecting' | 'offline';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
 export interface ToastMessage {
   id: string;
   kind: 'info' | 'success' | 'warn' | 'error';
   title: string;
   detail?: string;
+  action?: ToastAction;
 }
 
 interface BrainContextValue {
@@ -28,6 +34,8 @@ interface BrainContextValue {
   toggleTheme: () => void;
   sidebarOpen: boolean;
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  childPaneOpen: boolean;
+  setChildPaneOpen: React.Dispatch<React.SetStateAction<boolean>>;
   cmdOpen: boolean;
   setCmdOpen: React.Dispatch<React.SetStateAction<boolean>>;
   securityModalOpen: boolean;
@@ -45,6 +53,8 @@ interface BrainContextValue {
   devices: DevicesResponse | null;
   devicesLoading: boolean;
   refreshDevices: () => Promise<void>;
+  trashCount: number;
+  refreshTrashCount: () => Promise<void>;
   toasts: ToastMessage[];
   pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
@@ -78,6 +88,7 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
     return attr === 'dark' ? 'dark' : 'light';
   });
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 980);
+  const [childPaneOpen, setChildPaneOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [passkeyBannerDismissed, setPasskeyBannerDismissed] = useState(() => {
@@ -95,6 +106,7 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
   const [foldersLoading, setFoldersLoading] = useState(false);
   const [devices, setDevices] = useState<DevicesResponse | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  const [trashCount, setTrashCount] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [dataVersion, setDataVersion] = useState(0);
 
@@ -112,7 +124,7 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5200);
+    }, toast.action ? 7600 : 5200);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -191,6 +203,19 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
     }
   }, [auth.authenticated]);
 
+  const refreshTrashCount = useCallback(async () => {
+    if (!auth.authenticated || !auth.is_owner) {
+      setTrashCount(0);
+      return;
+    }
+    try {
+      const res = await brainApi.listTrash();
+      setTrashCount(res.total_count);
+    } catch {
+      // Keep previous trashCount on transient error
+    }
+  }, [auth.authenticated, auth.is_owner]);
+
   const refreshAuth = useCallback(async () => {
     setAuthLoading(true);
     try {
@@ -210,6 +235,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       setTree(null);
       setFolders(null);
       setDevices(null);
+      setTrashCount(0);
+      setChildPaneOpen(false);
       setCmdOpen(false);
       setSecurityModalOpen(false);
       return;
@@ -217,7 +244,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
     void refreshTree();
     void refreshFolders();
     void refreshDevices();
-  }, [auth.authenticated, refreshTree, refreshFolders, refreshDevices, dataVersion]);
+    void refreshTrashCount();
+  }, [auth.authenticated, refreshTree, refreshFolders, refreshDevices, refreshTrashCount, dataVersion]);
 
   // Periodic light refresh of devices while authenticated (30s fallback alongside live SSE)
   useEffect(() => {
@@ -269,7 +297,9 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
           ev.type === 'KnowledgeTreeMutated' ||
           ev.type === 'VaultDocumentChanged' ||
           ev.type === 'TriageDecisionRecorded' ||
-          ev.type === 'AgentProposalApproved'
+          ev.type === 'AgentProposalApproved' ||
+          ev.type === 'note_changed' ||
+          ev.type === 'note_deleted'
         ) {
           setDataVersion((v) => v + 1);
         }
@@ -318,6 +348,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       toggleTheme,
       sidebarOpen,
       setSidebarOpen,
+      childPaneOpen,
+      setChildPaneOpen,
       cmdOpen,
       setCmdOpen,
       securityModalOpen,
@@ -335,6 +367,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       devices,
       devicesLoading,
       refreshDevices,
+      trashCount,
+      refreshTrashCount,
       toasts,
       pushToast,
       dismissToast,
@@ -348,6 +382,7 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       theme,
       toggleTheme,
       sidebarOpen,
+      childPaneOpen,
       cmdOpen,
       securityModalOpen,
       passkeyBannerDismissed,
@@ -363,6 +398,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       devices,
       devicesLoading,
       refreshDevices,
+      trashCount,
+      refreshTrashCount,
       toasts,
       pushToast,
       dismissToast,

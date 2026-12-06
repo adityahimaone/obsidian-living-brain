@@ -1364,3 +1364,283 @@ async fn folders_endpoint_and_inferred_tree_branches_end_to_end() {
     let notes_body: Value = notes_res.json().await.unwrap();
     assert_eq!(notes_body["notes"].as_array().unwrap().len(), 6);
 }
+
+#[tokio::test]
+async fn v3_crud_trash_hygiene_and_enriched_metadata_endpoints() {
+    let h = spawn_harness().await;
+    let client = reqwest::Client::new();
+
+    // Seed additional files for hygiene & CRUD
+    fs::create_dir_all(h.vault_dir.join("CPNS-2026")).unwrap();
+    fs::write(
+        h.vault_dir.join("CPNS-2026/MOC-CPNS.sync-conflict-20260601.md"),
+        "# Conflict\n\nTiny conflict artifact.\n",
+    )
+    .unwrap();
+    fs::write(h.vault_dir.join("Untitled.md"), "").unwrap();
+    fs::write(
+        h.vault_dir.join("30-Knowledge/Dev/link-parent.md"),
+        "# Parent\n\nReferencing [[30-Knowledge/Dev/public-guide]].\n",
+    )
+    .unwrap();
+    h.state.store.reindex_vault().unwrap();
+
+    // 1. Unauthenticated access checks:
+    //    - /api/notes/recent, /api/notes/bulk-trash, /api/notes/bulk-move, PATCH rename, DELETE -> 401
+    //    - /api/studio/hygiene/* and /api/studio/trash* -> strict 404 stealth!
+    assert_eq!(
+        client
+            .get(format!("{}/api/notes/recent", h.public_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/notes/bulk-trash", h.public_url))
+            .json(&json!({ "paths": ["Untitled.md"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/studio/hygiene/scan", h.public_url))
+            .json(&json!({ "include_jev": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/studio/hygiene/preview?path=Untitled.md", h.public_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/studio/trash", h.public_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // Owner login
+    let login_res = client
+        .post(format!("{}/api/auth/dev-login", h.public_url))
+        .json(&json!({ "token": "test-owner-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), 200);
+    let cookie = login_res
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2. Enriched metadata on GET /api/notes/recent, GET /api/tree, GET /api/folders
+    let recent: Value = client
+        .get(format!("{}/api/notes/recent?limit=10", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recent_arr = recent["notes"].as_array().unwrap();
+    assert!(!recent_arr.is_empty());
+    let pub_summary = recent_arr
+        .iter()
+        .find(|n| n["rel_path"] == "30-Knowledge/Dev/public-guide.md")
+        .expect("public-guide in recent");
+    assert!(pub_summary["excerpt"].as_str().unwrap().len() > 5);
+    assert!(pub_summary["size_bytes"].as_u64().unwrap() > 10);
+    assert!(pub_summary["backlink_count"].as_u64().unwrap() >= 1);
+
+    let folders: Value = client
+        .get(format!("{}/api/folders", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(folders["total_notes"].as_u64().unwrap() >= 4);
+
+    // 3. PATCH /api/notes/:slug/rename rewrites wikilinks and updates slug/path
+    let rename_res = client
+        .patch(format!("{}/api/notes/public-guide/rename", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "new_rel_path": "30-Knowledge/Dev/public-guide-v3.md" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_res.status(), 200);
+    let rename_body: Value = rename_res.json().await.unwrap();
+    assert_eq!(rename_body["ok"], true);
+    assert_eq!(rename_body["new_rel_path"], "30-Knowledge/Dev/public-guide-v3.md");
+    assert!(rename_body["rewritten_links_count"].as_u64().unwrap() >= 1);
+    assert_eq!(rename_body["note"]["slug"], "public-guide-v3");
+
+    // 4. POST /api/studio/hygiene/scan + GET /api/studio/hygiene/preview
+    let scan_res = client
+        .post(format!("{}/api/studio/hygiene/scan", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "include_jev": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scan_res.status(), 200);
+    let scan_body: Value = scan_res.json().await.unwrap();
+    assert!(!scan_body["sync_conflicts"].as_array().unwrap().is_empty());
+    assert!(!scan_body["empty_untitled"].as_array().unwrap().is_empty());
+
+    let prev_res = client
+        .get(format!(
+            "{}/api/studio/hygiene/preview?path=CPNS-2026/MOC-CPNS.sync-conflict-20260601.md",
+            h.public_url
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prev_res.status(), 200);
+    let prev_body: Value = prev_res.json().await.unwrap();
+    assert!(prev_body["content"].as_str().unwrap().contains("Tiny conflict artifact"));
+    // Preview strictly blocks traversal & vault-only
+    assert_eq!(
+        client
+            .get(format!("{}/api/studio/hygiene/preview?path=../secret.txt", h.public_url))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/studio/hygiene/preview?path=Keys/secret.md", h.public_url))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // 5. POST /api/notes/bulk-trash + GET /api/studio/trash + restore + DELETE single + empty trash
+    let bulk_res = client
+        .post(format!("{}/api/notes/bulk-trash", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({
+            "paths": [
+                "CPNS-2026/MOC-CPNS.sync-conflict-20260601.md",
+                "Untitled.md"
+            ],
+            "reason": "hygiene_scan"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bulk_res.status(), 200);
+    let bulk_body: Value = bulk_res.json().await.unwrap();
+    assert_eq!(bulk_body["trashed_count"], 2);
+
+    let trash_list: Value = client
+        .get(format!("{}/api/studio/trash", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_list["total_count"], 2);
+
+    // Restore one trashed item
+    let first_id = trash_list["items"][0]["id"].as_str().unwrap().to_string();
+    let restore_res = client
+        .post(format!("{}/api/studio/trash/{first_id}/restore", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_res.status(), 200);
+    let restore_body: Value = restore_res.json().await.unwrap();
+    assert_eq!(restore_body["ok"], true);
+
+    // Soft-delete note via DELETE /api/notes/:slug
+    let del_res = client
+        .delete(format!("{}/api/notes/public-guide-v3", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+    let del_body: Value = del_res.json().await.unwrap();
+    assert_eq!(del_body["ok"], true);
+    assert_eq!(del_body["deleted_rel_path"], "30-Knowledge/Dev/public-guide-v3.md");
+
+    // Empty Trash permanently purges remaining items
+    let empty_res = client
+        .post(format!("{}/api/studio/trash/empty", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), 200);
+    let empty_body: Value = empty_res.json().await.unwrap();
+    assert_eq!(empty_body["purged_count"], 2);
+
+    let trash_after: Value = client
+        .get(format!("{}/api/studio/trash", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_after["total_count"], 0);
+
+    // 6. POST /api/notes/bulk-move moves a note into a new target directory
+    let move_res = client
+        .post(format!("{}/api/notes/bulk-move", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({
+            "paths": ["30-Knowledge/Dev/link-parent.md"],
+            "target_dir": "10-Projects/Moved"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(move_res.status(), 200);
+    let move_body: Value = move_res.json().await.unwrap();
+    assert_eq!(move_body["moved_count"], 1);
+    assert_eq!(
+        move_body["moved"][0]["new_rel_path"],
+        "10-Projects/Moved/link-parent.md"
+    );
+    assert!(h.vault_dir.join("10-Projects/Moved/link-parent.md").exists());
+}
+

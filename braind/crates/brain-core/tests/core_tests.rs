@@ -769,3 +769,300 @@ fn test_smart_path_to_tree_inference_and_non_mutating_indexing() {
     assert_eq!(canvases_dir.files[0].slug, "knowledge-tree");
 }
 
+#[test]
+fn test_soft_delete_restore_purge_empty_and_rename_crud() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(BrainDb::open_in_memory().unwrap());
+    let store = SyncStore::new(dir.path().to_path_buf(), Arc::clone(&db));
+
+    // Create target note + referencing note with path-qualified wikilink
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "30-Knowledge/Dev/old-guide.md".into(),
+            content: "# Old Guide\n\nDetailed architecture reference for Rust SQLite WAL indexing.\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "50-Daily/2026-12-06.md".into(),
+            content: "# Daily\n\nSee [[30-Knowledge/Dev/old-guide]] for details.\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    // Create a non-markdown canvas file to verify soft-delete works on ANY vault file
+    fs::create_dir_all(dir.path().join("60-Canvases")).unwrap();
+    fs::write(
+        dir.path().join("60-Canvases/scratch.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+
+    // 1. Check enriched metadata (excerpt, size_bytes, backlink_count)
+    let target = db
+        .get_note_by_path("30-Knowledge/Dev/old-guide.md", &AccessScope::Owner)
+        .unwrap()
+        .unwrap();
+    assert!(target.excerpt.contains("Detailed architecture reference"));
+    assert!(!target.excerpt.starts_with("Old Guide"));
+    assert!(target.size_bytes > 50);
+    assert_eq!(target.backlink_count, 1);
+
+    // 2. Rename/Move with wikilink rewrite + collision rejection
+    let renamed = store
+        .rename_or_move_note(
+            "30-Knowledge/Dev/old-guide.md",
+            "30-Knowledge/Dev/new-guide.md",
+            &Actor::Web,
+        )
+        .unwrap();
+    assert_eq!(renamed.old_rel_path, "30-Knowledge/Dev/old-guide.md");
+    assert_eq!(renamed.new_rel_path, "30-Knowledge/Dev/new-guide.md");
+    assert_eq!(renamed.rewritten_links_count, 1);
+    assert!(dir.path().join("30-Knowledge/Dev/new-guide.md").exists());
+    assert!(!dir.path().join("30-Knowledge/Dev/old-guide.md").exists());
+    let daily_after = store.read_raw_file("50-Daily/2026-12-06.md").unwrap();
+    assert!(daily_after.contains("[[30-Knowledge/Dev/new-guide]]"));
+
+    // Collision MUST fail with BrainError::Conflict
+    let collision = store.rename_or_move_note(
+        "50-Daily/2026-12-06.md",
+        "30-Knowledge/Dev/new-guide.md",
+        &Actor::Web,
+    );
+    assert!(matches!(collision, Err(brain_core::BrainError::Conflict(_))));
+    // Traversal and vault-only targets MUST fail
+    assert!(store.rename_or_move_note("50-Daily/2026-12-06.md", "../escape.md", &Actor::Web).is_err());
+    assert!(store.rename_or_move_note("50-Daily/2026-12-06.md", "Keys/leak.md", &Actor::Web).is_err());
+
+    // 3. Soft-delete Markdown note + non-Markdown canvas file
+    let del_md = store
+        .soft_delete_path("30-Knowledge/Dev/new-guide.md", &Actor::Web, "manual")
+        .unwrap();
+    assert!(!dir.path().join("30-Knowledge/Dev/new-guide.md").exists());
+    assert!(dir.path().join(&del_md.trashed_item.trash_rel_path).exists());
+    assert!(
+        db.get_note_by_path("30-Knowledge/Dev/new-guide.md", &AccessScope::Owner)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.count_trashed_items().unwrap(), 1);
+
+    // Reindexing MUST strictly ignore `_system/_trash/`!
+    let reindex_stats = store.reindex_vault().unwrap();
+    assert_eq!(reindex_stats.indexed_notes, 1); // only 50-Daily/2026-12-06.md!
+    assert!(
+        db.list_all_rel_paths()
+            .unwrap()
+            .iter()
+            .all(|p| !p.starts_with("_system/_trash/"))
+    );
+
+    // Soft-delete canvas too
+    let del_canvas = store
+        .soft_delete_path("60-Canvases/scratch.canvas", &Actor::Web, "hygiene_scan")
+        .unwrap();
+    assert!(!dir.path().join("60-Canvases/scratch.canvas").exists());
+    assert!(dir.path().join(&del_canvas.trashed_item.trash_rel_path).exists());
+    assert_eq!(db.count_trashed_items().unwrap(), 2);
+
+    // Cannot trash vault-only or _system/
+    assert!(store.soft_delete_path("Keys/secret.md", &Actor::Web, "manual").is_err());
+    assert!(store.soft_delete_path("_system/taxonomy.yaml", &Actor::Web, "manual").is_err());
+    assert!(store.soft_delete_path(&del_md.trashed_item.trash_rel_path, &Actor::Web, "manual").is_err());
+
+    // 4. Restore Markdown note — even if original path is now occupied (non-clobbering!)
+    fs::write(
+        dir.path().join("30-Knowledge/Dev/new-guide.md"),
+        "# Brand New Replacement\n",
+    )
+    .unwrap();
+    let restored = store
+        .restore_trashed_item(&del_md.trashed_item.id, &Actor::Web)
+        .unwrap();
+    assert_eq!(
+        restored.restored_rel_path,
+        "30-Knowledge/Dev/new-guide (restored).md"
+    );
+    assert!(dir.path().join("30-Knowledge/Dev/new-guide (restored).md").exists());
+    assert!(!dir.path().join(&del_md.trashed_item.trash_rel_path).exists());
+    assert!(restored.note.is_some());
+    assert_eq!(db.count_trashed_items().unwrap(), 1);
+
+    // 5. Empty remaining trash
+    let (purged_count, freed_bytes) = store.empty_trash().unwrap();
+    assert_eq!(purged_count, 1);
+    assert!(freed_bytes > 0);
+    assert!(!dir.path().join(&del_canvas.trashed_item.trash_rel_path).exists());
+    assert_eq!(db.count_trashed_items().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_hygiene_scanner_four_categories_and_safety_invariants() {
+    use brain_core::{JevClient, preview_vault_file, scan_vault_hygiene};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(BrainDb::open_in_memory().unwrap());
+    let store = SyncStore::new(dir.path().to_path_buf(), Arc::clone(&db));
+
+    // Seed vault-only files (MUST be strictly skipped!)
+    fs::create_dir_all(dir.path().join("Keys")).unwrap();
+    fs::create_dir_all(dir.path().join("Notes/Finance")).unwrap();
+    fs::write(dir.path().join("Keys/Untitled.md"), "").unwrap();
+    fs::write(dir.path().join("Notes/Finance/budget.sync-conflict-20260101.md"), "secret").unwrap();
+
+    // Seed _system/ files (MUST be strictly skipped!)
+    fs::create_dir_all(dir.path().join("_system")).unwrap();
+    fs::write(dir.path().join("_system/Untitled.md"), "").unwrap();
+
+    // Category 1: sync_conflicts
+    fs::create_dir_all(dir.path().join("CPNS-2026")).unwrap();
+    fs::write(
+        dir.path().join("CPNS-2026/MOC-CPNS.sync-conflict-20260601.md"),
+        "# Conflict Copy\n\nShort conflict note.\n",
+    )
+    .unwrap();
+    // Large conflict note (>150 words) -> MUST NOT be default_checked!
+    let big_words = "architecture ".repeat(170);
+    fs::write(
+        dir.path().join("CPNS-2026/Big.sync-conflict-20260602.md"),
+        format!("# Big Conflict\n\n{big_words}\n"),
+    )
+    .unwrap();
+
+    // Category 2: empty_untitled
+    fs::write(dir.path().join("Untitled.md"), "").unwrap();
+    fs::write(dir.path().join("Untitled 1.canvas"), "{}").unwrap();
+    fs::write(dir.path().join("00-Inbox-stub.md"), "# Stub\n\nJust four words.\n").unwrap();
+
+    // Category 3a: exact_hash duplicates (canonical has backlink + cleaner Spine path)
+    let dup_body = "# Rust Async Guide\n\n".to_string() + &"tokio runtime details ".repeat(90);
+    fs::create_dir_all(dir.path().join("30-Knowledge/Dev")).unwrap();
+    fs::create_dir_all(dir.path().join("90-Archive")).unwrap();
+    fs::write(dir.path().join("30-Knowledge/Dev/rust-async.md"), &dup_body).unwrap();
+    fs::write(dir.path().join("90-Archive/rust-async-copy.md"), &dup_body).unwrap();
+
+    // Category 3b: same_title duplicates (different content)
+    fs::write(
+        dir.path().join("30-Knowledge/Dev/api-integration.md"),
+        "# API Integration\n\nCanonical production API integration guide with authentication details and retries.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("90-Archive/api-integration-old.md"),
+        "# API Integration\n\nOlder draft notes from last quarter about API endpoints.\n",
+    )
+    .unwrap();
+
+    // Linking note creating backlinks to canonical copies (so backlink_count > 0!)
+    fs::create_dir_all(dir.path().join("50-Daily")).unwrap();
+    fs::write(
+        dir.path().join("50-Daily/index.md"),
+        "# Index\n\nLinks to [[30-Knowledge/Dev/rust-async]] and [[30-Knowledge/Dev/api-integration]].\n",
+    )
+    .unwrap();
+
+    // Category 4: stale_orphans (>90 days old, 0 backlinks, 0 outlinks, <80 words)
+    let stale_path = dir.path().join("00-Inbox/old-scratch.md");
+    fs::create_dir_all(stale_path.parent().unwrap()).unwrap();
+    fs::write(
+        &stale_path,
+        "# Old Scratch\n\nQuick unfinished thought from months ago that has twenty words in total to avoid being classified as an empty stub note.\n",
+    )
+    .unwrap();
+    // Set mtime to 150 days ago using `std::fs::File::set_modified`
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(150 * 86_400);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    // Reindex so SQLite knows edges & backlink counts
+    store.reindex_vault().unwrap();
+
+    let jev = JevClient::new(None, "http://127.0.0.1:1/unused".into(), false);
+    let report = scan_vault_hygiene(dir.path(), &db, Some(&jev), true)
+        .await
+        .unwrap();
+
+    // Vault-only and _system MUST never appear anywhere
+    let all_paths: Vec<&str> = report
+        .sync_conflicts
+        .iter()
+        .chain(report.empty_untitled.iter())
+        .chain(report.duplicates.iter().flat_map(|g| g.items.iter()))
+        .chain(report.stale_orphans.iter())
+        .map(|c| c.path.as_str())
+        .collect();
+    assert!(all_paths.iter().all(|p| !p.starts_with("Keys/") && !p.starts_with("Notes/Finance/") && !p.starts_with("_system/")));
+
+    // Verify all 4 categories found
+    assert_eq!(report.sync_conflicts.len(), 2);
+    let small_conflict = report
+        .sync_conflicts
+        .iter()
+        .find(|c| c.path.contains("MOC-CPNS"))
+        .unwrap();
+    let big_conflict = report
+        .sync_conflicts
+        .iter()
+        .find(|c| c.path.contains("Big.sync-conflict"))
+        .unwrap();
+    assert!(small_conflict.default_checked);
+    assert!(
+        !big_conflict.default_checked,
+        "Hard safety invariant: >=150 words conflict must NEVER be default_checked"
+    );
+
+    assert!(report.empty_untitled.iter().any(|c| c.path == "Untitled.md"));
+    assert!(report.empty_untitled.iter().any(|c| c.path == "Untitled 1.canvas"));
+    assert!(report.empty_untitled.iter().any(|c| c.path == "00-Inbox-stub.md"));
+
+    // Exact duplicate group: canonical kept, redundant copy checked even though >150 words (exact twin preserved!)
+    let exact_group = report
+        .duplicates
+        .iter()
+        .find(|g| g.duplicate_kind == "exact_hash")
+        .expect("exact_hash duplicate group");
+    assert_eq!(exact_group.keep_path, "30-Knowledge/Dev/rust-async.md");
+    let keep_item = exact_group.items.iter().find(|i| i.recommended_keep == Some(true)).unwrap();
+    let dup_item = exact_group.items.iter().find(|i| i.recommended_keep == Some(false)).unwrap();
+    assert!(!keep_item.default_checked);
+    assert!(keep_item.has_backlinks_warning);
+    assert!(dup_item.default_checked);
+
+    // Same-title duplicate group: canonical kept, neither pre-checked
+    let title_group = report
+        .duplicates
+        .iter()
+        .find(|g| g.duplicate_kind == "same_title")
+        .expect("same_title duplicate group");
+    assert_eq!(title_group.keep_path, "30-Knowledge/Dev/api-integration.md");
+    assert!(title_group.items.iter().all(|i| !i.default_checked));
+
+    // Stale orphan detected with Jev scores and NOT pre-checked
+    let stale = report
+        .stale_orphans
+        .iter()
+        .find(|c| c.path == "00-Inbox/old-scratch.md")
+        .expect("stale orphan detected");
+    assert!(!stale.default_checked);
+    assert!(stale.days_stale.unwrap_or(0) >= 149);
+    assert!(stale.jev_trash_prob.is_some());
+    assert!(stale.jev_keep_value.is_some());
+
+    // Preview blocks traversal and vault-only, allows active files
+    let prev = preview_vault_file(dir.path(), &db, "00-Inbox/old-scratch.md").unwrap();
+    assert!(prev.content.contains("Quick unfinished thought"));
+    assert!(!prev.truncated);
+    assert!(preview_vault_file(dir.path(), &db, "../etc/passwd").is_err());
+    assert!(preview_vault_file(dir.path(), &db, "Keys/Untitled.md").is_err());
+}
+
+

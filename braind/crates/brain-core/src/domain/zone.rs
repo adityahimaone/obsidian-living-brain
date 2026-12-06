@@ -123,10 +123,20 @@ impl ZoneGatekeeper {
         false
     }
 
+    /// Returns true for paths inside the Soft-Delete Trash quarantine (`_system/_trash/`).
+    pub fn is_trash_path(rel_path: &str) -> bool {
+        let normalized = rel_path.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        trimmed == "_system/_trash" || trimmed.starts_with("_system/_trash/")
+    }
+
     /// Returns true for internal tooling / VCS directories that are never indexed as notes.
     pub fn is_ignored_system_path(rel_path: &str) -> bool {
         let normalized = rel_path.replace('\\', "/");
         let trimmed = normalized.trim_start_matches('/');
+        if Self::is_trash_path(trimmed) {
+            return true;
+        }
         for seg in trimmed.split('/') {
             if seg == ".git"
                 || seg == ".obsidian"
@@ -137,6 +147,24 @@ impl ZoneGatekeeper {
             {
                 return true;
             }
+        }
+        false
+    }
+
+    /// Returns true for protected system paths that cannot be moved, renamed, or trashed directly.
+    /// Note: `_system/_conflicts/` artifacts ARE allowed to be trashed by the Hygiene Scanner,
+    /// while `_system/_trash/` and all other `_system/` config/system files are blocked.
+    pub fn is_protected_system_path(rel_path: &str, allow_conflicts: bool) -> bool {
+        let normalized = rel_path.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        if Self::is_ignored_system_path(trimmed) {
+            return true;
+        }
+        if trimmed == "_system" || trimmed.starts_with("_system/") {
+            if allow_conflicts && trimmed.starts_with("_system/_conflicts/") {
+                return false;
+            }
+            return true;
         }
         false
     }

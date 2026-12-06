@@ -1,23 +1,36 @@
 import type {
   AuthSession,
   BrainSseEvent,
+  BulkMoveResponse,
+  BulkTrashResponse,
   CanvasSummary,
   ConflictFork,
   DeviceSyncStatus,
   DevicesResponse,
+  EmptyTrashResponse,
   FolderFileItem,
   FolderNode,
   FoldersResponse,
   GraphResponse,
+  HygieneCandidate,
+  HygieneDuplicateGroup,
+  HygienePreviewResponse,
+  HygieneScanReport,
   JsonCanvasDocument,
   KnowledgeTreeNode,
   KnowledgeTreeResponse,
   NoteDetail,
   NoteSummary,
   PasskeyRecord,
+  PurgeTrashedResponse,
+  RenameNoteResponse,
+  RestoreTrashedResponse,
   SearchHit,
+  SoftDeleteResponse,
   StagedProposal,
   StudioActivityResponse,
+  TrashListResponse,
+  TrashedItem,
   TreeNoteItem,
   TriageItem,
   TriggerDeviceSyncResponse,
@@ -110,6 +123,8 @@ function normalizeNoteSummary(raw: Record<string, unknown>): NoteSummary {
     author_id: String(raw.author_id ?? fm.author_id ?? 'owner'),
     content_sha256: String(raw.content_sha256 ?? raw.sha256 ?? ''),
     word_count: Number(raw.word_count ?? 0),
+    backlink_count: raw.backlink_count != null ? Number(raw.backlink_count) : undefined,
+    size_bytes: raw.size_bytes != null ? Number(raw.size_bytes) : undefined,
     tags,
     created_at: String(raw.created_at ?? ''),
     updated_at: String(raw.updated_at ?? raw.created_at ?? ''),
@@ -166,6 +181,10 @@ function normalizeTreeNoteItem(n: Record<string, unknown>): TreeNoteItem {
     slug: String(n.slug ?? ''),
     title: String(n.title ?? n.slug ?? ''),
     rel_path: n.rel_path != null ? String(n.rel_path) : undefined,
+    excerpt: n.excerpt != null ? String(n.excerpt) : undefined,
+    word_count: n.word_count != null ? Number(n.word_count) : undefined,
+    backlink_count: n.backlink_count != null ? Number(n.backlink_count) : undefined,
+    size_bytes: n.size_bytes != null ? Number(n.size_bytes) : undefined,
     maturity: typeof n.maturity === 'number' ? n.maturity : null,
     note_type: n.note_type ? String(n.note_type) : null,
     security_zone: n.security_zone === 'public' || n.zone === 'public' ? 'public' : 'private',
@@ -204,6 +223,11 @@ function normalizeFolderFile(raw: Record<string, unknown>): FolderFileItem {
     rel_path: relPath,
     tree_path: raw.tree_path != null ? String(raw.tree_path) : null,
     security_zone: raw.security_zone === 'public' || raw.zone === 'public' ? 'public' : 'private',
+    excerpt: raw.excerpt != null ? String(raw.excerpt) : undefined,
+    word_count: raw.word_count != null ? Number(raw.word_count) : undefined,
+    backlink_count: raw.backlink_count != null ? Number(raw.backlink_count) : undefined,
+    size_bytes: raw.size_bytes != null ? Number(raw.size_bytes) : undefined,
+    updated_at: raw.updated_at ? String(raw.updated_at) : undefined,
   };
 }
 
@@ -283,6 +307,11 @@ function buildFoldersClientSide(
       rel_path: n.rel_path,
       tree_path: n.tree_path,
       security_zone: n.security_zone,
+      excerpt: n.excerpt,
+      word_count: n.word_count,
+      backlink_count: n.backlink_count,
+      size_bytes: n.size_bytes,
+      updated_at: n.updated_at,
     });
   }
 
@@ -446,6 +475,103 @@ function defaultPasskeyLabel(): string {
   if (/Android/i.test(ua)) return 'Android Passkey';
   if (/Windows/i.test(ua)) return 'Windows Hello';
   return 'Browser Passkey';
+}
+
+function normalizeTrashedItem(raw: Record<string, unknown>): TrashedItem {
+  const deletedAt = String(raw.deleted_at ?? '');
+  const expiresAt = String(raw.expires_at ?? '');
+  let daysRemaining = typeof raw.days_remaining === 'number' ? raw.days_remaining : 30;
+  if (raw.days_remaining == null && expiresAt) {
+    const expMs = Date.parse(expiresAt);
+    if (!Number.isNaN(expMs)) {
+      daysRemaining = Math.max(0, Math.ceil((expMs - Date.now()) / 86400_000));
+    }
+  }
+  return {
+    id: String(raw.id ?? ''),
+    original_rel_path: String(raw.original_rel_path ?? ''),
+    trash_rel_path: String(raw.trash_rel_path ?? ''),
+    title: String(raw.title ?? raw.original_rel_path ?? 'Trashed file'),
+    reason: String(raw.reason ?? 'manual'),
+    size_bytes: Number(raw.size_bytes ?? 0),
+    word_count: Number(raw.word_count ?? 0),
+    content_sha256: raw.content_sha256 != null ? String(raw.content_sha256) : null,
+    deleted_at: deletedAt,
+    expires_at: expiresAt,
+    days_remaining: daysRemaining,
+  };
+}
+
+function normalizeHygieneCandidate(
+  raw: Record<string, unknown>,
+  fallbackCategory: HygieneCandidate['category'],
+): HygieneCandidate {
+  const catRaw = String(raw.category ?? fallbackCategory);
+  const category: HygieneCandidate['category'] =
+    catRaw === 'sync_conflicts' ||
+    catRaw === 'empty_untitled' ||
+    catRaw === 'duplicates' ||
+    catRaw === 'stale_orphans'
+      ? catRaw
+      : fallbackCategory;
+  const backlink_count = Number(raw.backlink_count ?? 0);
+  const word_count = Number(raw.word_count ?? 0);
+  const recommended_keep = Boolean(raw.recommended_keep ?? false);
+  // Defense-in-depth UI safety invariant: never allow backlinked notes or canonical KEEP copies to default-check
+  const rawDefaultChecked = Boolean(raw.default_checked ?? false);
+  const safeDefaultChecked =
+    rawDefaultChecked &&
+    !recommended_keep &&
+    backlink_count === 0 &&
+    (word_count < 150 || raw.duplicate_kind === 'exact_hash');
+
+  return {
+    path: String(raw.path ?? ''),
+    title: String(raw.title ?? String(raw.path ?? '').split('/').pop() ?? 'Untitled'),
+    category,
+    reason: String(raw.reason ?? ''),
+    size_bytes: Number(raw.size_bytes ?? 0),
+    word_count,
+    backlink_count,
+    outlink_count: Number(raw.outlink_count ?? 0),
+    updated_at: String(raw.updated_at ?? ''),
+    default_checked: safeDefaultChecked,
+    has_backlinks_warning: Boolean(raw.has_backlinks_warning ?? backlink_count > 0),
+    group_id: raw.group_id != null ? String(raw.group_id) : undefined,
+    duplicate_kind:
+      raw.duplicate_kind === 'exact_hash' || raw.duplicate_kind === 'same_title'
+        ? raw.duplicate_kind
+        : undefined,
+    recommended_keep,
+    days_stale: typeof raw.days_stale === 'number' ? raw.days_stale : undefined,
+    jev_trash_prob: typeof raw.jev_trash_prob === 'number' ? raw.jev_trash_prob : undefined,
+    jev_keep_value: typeof raw.jev_keep_value === 'number' ? raw.jev_keep_value : undefined,
+    jev_is_mock: typeof raw.jev_is_mock === 'boolean' ? raw.jev_is_mock : undefined,
+  };
+}
+
+function normalizeHygieneDuplicateGroup(raw: Record<string, unknown>): HygieneDuplicateGroup {
+  const duplicate_kind: 'exact_hash' | 'same_title' =
+    raw.duplicate_kind === 'exact_hash' ? 'exact_hash' : 'same_title';
+  const items = asArray<Record<string, unknown>>(raw.items).map((item) =>
+    normalizeHygieneCandidate(
+      { ...item, duplicate_kind: item.duplicate_kind ?? duplicate_kind },
+      'duplicates',
+    ),
+  );
+  const keep_path =
+    String(raw.keep_path ?? items.find((i) => i.recommended_keep)?.path ?? items[0]?.path ?? '');
+  return {
+    group_id: String(raw.group_id ?? keep_path),
+    duplicate_kind,
+    label: String(raw.label ?? items[0]?.title ?? keep_path),
+    keep_path,
+    items: items.map((item) => ({
+      ...item,
+      recommended_keep: item.recommended_keep || item.path === keep_path,
+      default_checked: item.path === keep_path ? false : item.default_checked,
+    })),
+  };
 }
 
 export const brainApi = {
@@ -813,7 +939,13 @@ export const brainApi = {
     await fetchJson('/api/auth/logout', { method: 'POST' });
   },
 
-  async listNotes(params?: { tree_path?: string; zone?: string; limit?: number }): Promise<NoteSummary[]> {
+  async listNotes(params?: {
+    tree_path?: string;
+    zone?: string;
+    sort?: 'updated' | 'name' | 'words' | 'backlinks';
+    limit?: number;
+    offset?: number;
+  }): Promise<NoteSummary[]> {
     if (IS_DEMO_MODE) {
       const m = await import('./demoData');
       let list = m.demoNoteSummaries(demoOwnerFlag);
@@ -824,10 +956,25 @@ export const brainApi = {
     const qs = new URLSearchParams();
     if (params?.tree_path) qs.set('tree_path', params.tree_path);
     if (params?.zone) qs.set('zone', params.zone);
+    if (params?.sort) qs.set('sort', params.sort);
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs}` : '';
     const raw = await fetchJson<unknown>(`/api/notes${suffix}`);
     return asArray<Record<string, unknown>>(raw, 'notes', 'items', 'data').map(normalizeNoteSummary);
+  },
+
+  async listRecentNotes(limit = 30): Promise<NoteSummary[]> {
+    if (IS_DEMO_MODE) {
+      return this.listNotes({ limit });
+    }
+    try {
+      const raw = await fetchJson<unknown>(`/api/notes/recent?limit=${encodeURIComponent(String(limit))}`);
+      return asArray<Record<string, unknown>>(raw, 'notes', 'items', 'data').map(normalizeNoteSummary);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) throw err;
+      return this.listNotes({ sort: 'updated', limit });
+    }
   },
 
   async getNote(slug: string): Promise<NoteDetail> {
@@ -873,23 +1020,38 @@ export const brainApi = {
     };
   },
 
-  async createQuickNote(payload: { title: string; content: string; folder?: string; zone?: 'private' | 'public' }): Promise<NoteSummary> {
+  async createQuickNote(payload: {
+    title: string;
+    content: string;
+    folder?: string;
+    tree_path?: string | null;
+    rel_path?: string;
+    zone?: 'private' | 'public';
+  }): Promise<NoteSummary> {
+    const cleanFolder = (payload.folder ?? '00-Inbox').replace(/^\/+|\/+$/g, '');
+    const fileSlug = slugify(payload.title || 'capture') || `note-${Date.now()}`;
+    const computedRelPath =
+      payload.rel_path ||
+      (cleanFolder ? `${cleanFolder}/${fileSlug}.md` : `${fileSlug}.md`);
+
     if (IS_DEMO_MODE) {
-      const slug = slugify(payload.title || 'quick-note');
+      const slug = slugify(computedRelPath.replace(/\.md$/i, '')) || fileSlug;
       const created: NoteDetail = {
         id: crypto.randomUUID(),
         slug,
-        rel_path: `00-Inbox/${slug}.md`,
+        rel_path: computedRelPath,
         title: payload.title,
         security_zone: payload.zone ?? 'private',
         publish: payload.zone === 'public',
-        tree_path: null,
+        tree_path: payload.tree_path ?? null,
         note_type: 'log',
         maturity: 1,
         author_type: 'human',
         author_id: 'aditya',
         content_sha256: 'demo-sha',
         word_count: payload.content.split(/\s+/).filter(Boolean).length,
+        backlink_count: 0,
+        size_bytes: payload.content.length,
         tags: ['inbox'],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -904,17 +1066,322 @@ export const brainApi = {
       m.DEMO_NOTES.unshift(created);
       return created;
     }
+
+    let finalContent = payload.content;
+    if (payload.tree_path && !/^---\r?\n/.test(finalContent)) {
+      finalContent = `---\ntitle: "${payload.title.replace(/"/g, '\\"')}"\ntree_path: "${payload.tree_path}"\n---\n\n${finalContent}`;
+    }
+
     const raw = await fetchJson<Record<string, unknown>>('/api/notes', {
       method: 'POST',
       body: JSON.stringify({
         title: payload.title,
-        content: payload.content,
-        folder: payload.folder ?? '00-Inbox',
-        rel_path: `00-Inbox/${slugify(payload.title || 'capture')}.md`,
+        content: finalContent,
+        folder: cleanFolder || undefined,
+        rel_path: computedRelPath,
+        tree_path: payload.tree_path || undefined,
         zone: payload.zone ?? 'private',
       }),
     });
     return normalizeNoteSummary((raw.note as Record<string, unknown>) ?? raw);
+  },
+
+  async renameNote(slug: string, newRelPath: string): Promise<RenameNoteResponse> {
+    if (IS_DEMO_MODE) {
+      const nextSlug = slugify(newRelPath.replace(/\.md$/i, ''));
+      return {
+        ok: true,
+        old_rel_path: `${slug}.md`,
+        new_rel_path: newRelPath,
+        slug: nextSlug,
+        rewritten_links_count: 0,
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/notes/${encodeURIComponent(slug)}/rename`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ new_rel_path: newRelPath }),
+      },
+    );
+    const note =
+      raw.note && typeof raw.note === 'object'
+        ? normalizeNoteDetail(raw.note as Record<string, unknown>)
+        : undefined;
+    const resolvedNewPath = String(raw.new_rel_path ?? note?.rel_path ?? newRelPath);
+    return {
+      ok: Boolean(raw.ok ?? true),
+      note,
+      old_rel_path: String(raw.old_rel_path ?? ''),
+      new_rel_path: resolvedNewPath,
+      slug: note?.slug || String(raw.slug ?? slugify(resolvedNewPath)),
+      rewritten_links_count: Number(raw.rewritten_links_count ?? 0),
+      sync_seq: typeof raw.sync_seq === 'number' ? raw.sync_seq : undefined,
+    };
+  },
+
+  async trashNote(slug: string, reason = 'manual'): Promise<SoftDeleteResponse> {
+    if (IS_DEMO_MODE) {
+      const now = new Date().toISOString();
+      const exp = new Date(Date.now() + 30 * 86400_000).toISOString();
+      return {
+        ok: true,
+        deleted_rel_path: `${slug}.md`,
+        trashed_item: {
+          id: `demo-trash-${Date.now()}`,
+          original_rel_path: `${slug}.md`,
+          trash_rel_path: `_system/_trash/${slug}.md`,
+          title: slug,
+          reason,
+          size_bytes: 120,
+          word_count: 20,
+          content_sha256: null,
+          deleted_at: now,
+          expires_at: exp,
+          days_remaining: 30,
+        },
+      };
+    }
+    const qs = reason ? `?reason=${encodeURIComponent(reason)}` : '';
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/notes/${encodeURIComponent(slug)}${qs}`,
+      {
+        method: 'DELETE',
+        body: JSON.stringify({ reason }),
+      },
+    );
+    const tiRaw = (raw.trashed_item as Record<string, unknown>) ?? {};
+    const trashed_item = normalizeTrashedItem(tiRaw);
+    return {
+      ok: Boolean(raw.ok ?? true),
+      deleted_rel_path: String(raw.deleted_rel_path ?? trashed_item.original_rel_path),
+      sync_seq: typeof raw.sync_seq === 'number' ? raw.sync_seq : undefined,
+      trashed_item,
+    };
+  },
+
+  async bulkTrash(paths: string[], reason = 'manual'): Promise<BulkTrashResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, trashed_count: paths.length, trashed_items: [], failed: [] };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/notes/bulk-trash', {
+      method: 'POST',
+      body: JSON.stringify({ paths, reason }),
+    });
+    const trashed_items = asArray<Record<string, unknown>>(raw.trashed_items ?? raw.trashed).map(
+      normalizeTrashedItem,
+    );
+    const failed = asArray<Record<string, unknown>>(raw.failed).map((f) => ({
+      path: String(f.path ?? ''),
+      error: String(f.error ?? 'Failed'),
+    }));
+    return {
+      ok: Boolean(raw.ok ?? true),
+      trashed_count: Number(raw.trashed_count ?? trashed_items.length),
+      trashed_items,
+      failed,
+    };
+  },
+
+  async bulkMove(paths: string[], targetDir: string): Promise<BulkMoveResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, moved_count: paths.length, moved: [], failed: [] };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/notes/bulk-move', {
+      method: 'POST',
+      body: JSON.stringify({ paths, target_dir: targetDir }),
+    });
+    const moved = asArray<Record<string, unknown>>(raw.moved).map((m) => ({
+      old_rel_path: String(m.old_rel_path ?? ''),
+      new_rel_path: String(m.new_rel_path ?? ''),
+      slug: String(m.slug ?? ''),
+      sync_seq: typeof m.sync_seq === 'number' ? m.sync_seq : undefined,
+    }));
+    const failed = asArray<Record<string, unknown>>(raw.failed).map((f) => ({
+      path: String(f.path ?? ''),
+      error: String(f.error ?? 'Failed'),
+    }));
+    return {
+      ok: Boolean(raw.ok ?? true),
+      moved_count: Number(raw.moved_count ?? moved.length),
+      moved,
+      failed,
+    };
+  },
+
+  async scanVaultHygiene(includeJev = false): Promise<HygieneScanReport> {
+    if (IS_DEMO_MODE) {
+      return {
+        scanned_at: new Date().toISOString(),
+        scanned_files: 48,
+        include_jev: includeJev,
+        summary: {
+          total_candidates: 0,
+          default_checked_count: 0,
+          reclaimable_bytes: 0,
+          sync_conflicts_count: 0,
+          empty_untitled_count: 0,
+          duplicates_groups_count: 0,
+          duplicates_redundant_count: 0,
+          stale_orphans_count: 0,
+        },
+        sync_conflicts: [],
+        empty_untitled: [],
+        duplicates: [],
+        stale_orphans: [],
+      };
+    }
+    const qs = includeJev ? '?include_jev=true' : '';
+    const raw = await fetchJson<Record<string, unknown>>(`/api/studio/hygiene/scan${qs}`, {
+      method: 'POST',
+      body: JSON.stringify({ include_jev: includeJev }),
+    });
+    const sync_conflicts = asArray<Record<string, unknown>>(raw.sync_conflicts).map((c) =>
+      normalizeHygieneCandidate(c, 'sync_conflicts'),
+    );
+    const empty_untitled = asArray<Record<string, unknown>>(raw.empty_untitled).map((c) =>
+      normalizeHygieneCandidate(c, 'empty_untitled'),
+    );
+    const duplicates = asArray<Record<string, unknown>>(raw.duplicates).map(
+      normalizeHygieneDuplicateGroup,
+    );
+    const stale_orphans = asArray<Record<string, unknown>>(raw.stale_orphans).map((c) =>
+      normalizeHygieneCandidate(c, 'stale_orphans'),
+    );
+    const summaryRaw =
+      raw.summary && typeof raw.summary === 'object'
+        ? (raw.summary as Record<string, unknown>)
+        : {};
+    const dupRedundantCount = duplicates.reduce(
+      (sum, g) => sum + g.items.filter((i) => !i.recommended_keep && i.path !== g.keep_path).length,
+      0,
+    );
+    const allTrashable = [
+      ...sync_conflicts,
+      ...empty_untitled,
+      ...duplicates.flatMap((g) => g.items.filter((i) => !i.recommended_keep && i.path !== g.keep_path)),
+      ...stale_orphans,
+    ];
+    return {
+      scanned_at: String(raw.scanned_at ?? new Date().toISOString()),
+      scanned_files: Number(raw.scanned_files ?? 0),
+      include_jev: Boolean(raw.include_jev ?? includeJev),
+      summary: {
+        total_candidates: Number(summaryRaw.total_candidates ?? allTrashable.length),
+        default_checked_count: Number(
+          summaryRaw.default_checked_count ?? allTrashable.filter((c) => c.default_checked).length,
+        ),
+        reclaimable_bytes: Number(
+          summaryRaw.reclaimable_bytes ??
+            allTrashable.reduce((sum, c) => sum + (c.size_bytes || 0), 0),
+        ),
+        sync_conflicts_count: Number(summaryRaw.sync_conflicts_count ?? sync_conflicts.length),
+        empty_untitled_count: Number(summaryRaw.empty_untitled_count ?? empty_untitled.length),
+        duplicates_groups_count: Number(summaryRaw.duplicates_groups_count ?? duplicates.length),
+        duplicates_redundant_count: Number(summaryRaw.duplicates_redundant_count ?? dupRedundantCount),
+        stale_orphans_count: Number(summaryRaw.stale_orphans_count ?? stale_orphans.length),
+      },
+      sync_conflicts,
+      empty_untitled,
+      duplicates,
+      stale_orphans,
+    };
+  },
+
+  async previewHygieneFile(path: string): Promise<HygienePreviewResponse> {
+    if (IS_DEMO_MODE) {
+      return {
+        path,
+        title: path.split('/').pop() || path,
+        size_bytes: 0,
+        word_count: 0,
+        backlink_count: 0,
+        updated_at: new Date().toISOString(),
+        content: '',
+        truncated: false,
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/studio/hygiene/preview?path=${encodeURIComponent(path)}`,
+    );
+    return {
+      path: String(raw.path ?? path),
+      title: String(raw.title ?? path.split('/').pop() ?? path),
+      size_bytes: Number(raw.size_bytes ?? 0),
+      word_count: Number(raw.word_count ?? 0),
+      backlink_count: Number(raw.backlink_count ?? 0),
+      updated_at: String(raw.updated_at ?? ''),
+      content: String(raw.content ?? ''),
+      truncated: Boolean(raw.truncated ?? false),
+    };
+  },
+
+  async listTrash(): Promise<TrashListResponse> {
+    if (IS_DEMO_MODE) {
+      return { items: [], total_count: 0, total_bytes: 0 };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/studio/trash');
+    const items = asArray<Record<string, unknown>>(raw, 'items', 'trashed_items').map(
+      normalizeTrashedItem,
+    );
+    const total_bytes =
+      typeof raw.total_bytes === 'number'
+        ? raw.total_bytes
+        : items.reduce((s, item) => s + item.size_bytes, 0);
+    return {
+      items,
+      total_count: Number(raw.total_count ?? items.length),
+      total_bytes,
+    };
+  },
+
+  async restoreTrashedItem(id: string): Promise<RestoreTrashedResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, id, restored_rel_path: '', note: null };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/studio/trash/${encodeURIComponent(id)}/restore`,
+      { method: 'POST' },
+    );
+    return {
+      ok: Boolean(raw.ok ?? true),
+      id: String(raw.id ?? id),
+      restored_rel_path: String(raw.restored_rel_path ?? ''),
+      sync_seq: typeof raw.sync_seq === 'number' ? raw.sync_seq : undefined,
+      note:
+        raw.note && typeof raw.note === 'object'
+          ? normalizeNoteSummary(raw.note as Record<string, unknown>)
+          : null,
+    };
+  },
+
+  async purgeTrashedItem(id: string): Promise<PurgeTrashedResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, id, purged_rel_path: '' };
+    }
+    const raw = await fetchJson<Record<string, unknown>>(
+      `/api/studio/trash/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+    return {
+      ok: Boolean(raw.ok ?? true),
+      id: String(raw.id ?? id),
+      purged_rel_path: String(raw.purged_rel_path ?? ''),
+    };
+  },
+
+  async emptyTrash(): Promise<EmptyTrashResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, purged_count: 0, freed_bytes: 0 };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/studio/trash/empty', {
+      method: 'POST',
+    });
+    return {
+      ok: Boolean(raw.ok ?? true),
+      purged_count: Number(raw.purged_count ?? 0),
+      freed_bytes: Number(raw.freed_bytes ?? 0),
+    };
   },
 
   async getTree(): Promise<KnowledgeTreeResponse> {
@@ -1318,6 +1785,8 @@ export const brainApi = {
         'AgentProposalSubmitted',
         'AgentProposalApproved',
         'device_sync_updated',
+        'note_changed',
+        'note_deleted',
       ];
       for (const t of namedTypes) {
         next.addEventListener(t, (e) => handleMsg(e as MessageEvent, t));

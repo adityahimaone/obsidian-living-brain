@@ -219,6 +219,7 @@ pub fn spawn_fs_watcher(state: Arc<AppState>) -> Option<RecommendedWatcher> {
                         };
                         let rel_str = rel.to_string_lossy().replace('\\', "/");
                         if ZoneGatekeeper::is_ignored_system_path(&rel_str)
+                            || ZoneGatekeeper::is_trash_path(&rel_str)
                             || ZoneGatekeeper::is_vault_only_path(&rel_str)
                             || rel_str.starts_with("_system/_conflicts/")
                             || rel_str.contains(".tmp.")
@@ -468,6 +469,30 @@ pub fn spawn_tailscale_discovery(state: Arc<AppState>) {
                 }
                 Err(_) => {
                     tracing::debug!("tailscale status --json timed out");
+                }
+            }
+        }
+    });
+}
+
+/// Periodic 24-hour background sweeper that permanently purges expired 30-day Trash items
+/// from `_system/_trash/` and `trashed_items` (ADR-0016).
+pub fn spawn_trash_sweeper(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(86_400));
+        loop {
+            interval.tick().await;
+            match state.store.sweep_expired_trash() {
+                Ok(purged) if purged > 0 => {
+                    tracing::info!(purged, "Expired 30-day trash items permanently swept");
+                    let _ = state.git_tx.send((
+                        Actor::Human("trash-sweeper".to_string()),
+                        format!("sweep {purged} expired trash item(s)"),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to sweep expired trash items");
                 }
             }
         }

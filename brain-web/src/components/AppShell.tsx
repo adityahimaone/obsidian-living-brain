@@ -1,16 +1,14 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { Link, useRouter } from '@/lib/router';
 import { colorForDomain } from '@/lib/format';
-import type { FolderFileItem, FolderNode, KnowledgeTreeNode, TreeNoteItem } from '@/types/brain';
+import type { FolderNode, KnowledgeTreeNode } from '@/types/brain';
 import { SidebarDeviceWidget } from '@/components/DeviceSyncPanel';
 import { DitherSkeleton } from '@/components/DitherSurface';
+import { ChildNoteList, type ChildPaneSelection } from '@/components/ChildNoteList';
 import {
   UiButton,
-  UiCollapsible,
-  UiCollapsiblePanel,
-  UiCollapsibleTrigger,
   UiPopover,
   UiPopoverClose,
   UiPopoverContent,
@@ -26,19 +24,20 @@ import {
   IconCanvas,
   IconChevronDown,
   IconChevronRight,
-  IconFile,
+  IconClean,
+  IconClock,
+  IconColumns,
   IconFingerprint,
   IconFolder,
   IconFolderOpen,
-  IconGlobe,
   IconGraph,
   IconHome,
   IconInbox,
   IconKey,
   IconLoader,
-  IconLock,
   IconLogOut,
   IconMoon,
+  IconPanelChild,
   IconSearch,
   IconShield,
   IconSidebar,
@@ -48,8 +47,6 @@ import {
   IconX,
 } from './Icons';
 
-const BRANCH_PAGE_SIZE = 100;
-
 function maturityColor(score: number | null): string {
   if (score == null) return 'var(--border-strong)';
   if (score >= 4.2) return '#15803d';
@@ -58,34 +55,31 @@ function maturityColor(score: number | null): string {
   return '#a8a29e';
 }
 
-function matchesTreeNote(n: TreeNoteItem, q: string): boolean {
-  return (
-    n.title.toLowerCase().includes(q) ||
-    n.slug.toLowerCase().includes(q) ||
-    (n.rel_path ? n.rel_path.toLowerCase().includes(q) : false)
-  );
-}
-
-function filterTreeNodes(
+function filterTreeHierarchy(
   nodes: KnowledgeTreeNode[],
   query: string,
   zoneFilter: 'all' | 'public' | 'private',
 ): KnowledgeTreeNode[] {
   const q = query.trim().toLowerCase();
   const visit = (node: KnowledgeTreeNode): KnowledgeTreeNode | null => {
-    const labelMatch = !q || node.label.toLowerCase().includes(q) || node.id.toLowerCase().includes(q);
-    const matchedNotes = node.notes.filter((n) => {
+    const labelMatch =
+      !q || node.label.toLowerCase().includes(q) || node.id.toLowerCase().includes(q);
+    const matchingDirectNotes = node.notes.filter((n) => {
       if (zoneFilter !== 'all' && n.security_zone !== zoneFilter) return false;
       if (!q) return true;
-      return labelMatch || matchesTreeNote(n, q);
+      return (
+        labelMatch ||
+        n.title.toLowerCase().includes(q) ||
+        (n.rel_path ? n.rel_path.toLowerCase().includes(q) : false)
+      );
     });
     const matchedChildren = node.children.map(visit).filter(Boolean) as KnowledgeTreeNode[];
-    const totalCount = matchedNotes.length + matchedChildren.reduce((s, c) => s + c.note_count, 0);
+    const totalCount =
+      matchingDirectNotes.length + matchedChildren.reduce((s, c) => s + c.note_count, 0);
     if (zoneFilter !== 'all' && totalCount === 0) return null;
     if (q && !labelMatch && totalCount === 0) return null;
     return {
       ...node,
-      notes: matchedNotes,
       children: matchedChildren,
       note_count: zoneFilter === 'all' && !q ? node.note_count : totalCount,
     };
@@ -93,16 +87,7 @@ function filterTreeNodes(
   return nodes.map(visit).filter(Boolean) as KnowledgeTreeNode[];
 }
 
-function matchesFolderFile(f: FolderFileItem, q: string): boolean {
-  return (
-    f.title.toLowerCase().includes(q) ||
-    f.name.toLowerCase().includes(q) ||
-    f.slug.toLowerCase().includes(q) ||
-    f.rel_path.toLowerCase().includes(q)
-  );
-}
-
-function filterFolderNodes(
+function filterFolderHierarchy(
   folders: FolderNode[],
   query: string,
   zoneFilter: 'all' | 'public' | 'private',
@@ -111,65 +96,86 @@ function filterFolderNodes(
   const visit = (node: FolderNode): FolderNode | null => {
     const folderMatch =
       !q || node.name.toLowerCase().includes(q) || node.path.toLowerCase().includes(q);
-    const matchedFiles = node.files.filter((f) => {
+    const matchedDirectFiles = node.files.filter((f) => {
       if (zoneFilter !== 'all' && f.security_zone !== zoneFilter) return false;
       if (!q) return true;
-      return folderMatch || matchesFolderFile(f, q);
+      return (
+        folderMatch ||
+        f.title.toLowerCase().includes(q) ||
+        f.name.toLowerCase().includes(q) ||
+        f.rel_path.toLowerCase().includes(q)
+      );
     });
     const matchedSubfolders = node.folders.map(visit).filter(Boolean) as FolderNode[];
     const totalFiles =
-      matchedFiles.length + matchedSubfolders.reduce((sum, child) => sum + child.file_count, 0);
-    const totalNotes =
-      matchedFiles.filter((f) => f.kind === 'note').length +
-      matchedSubfolders.reduce((sum, child) => sum + child.note_count, 0);
+      matchedDirectFiles.length + matchedSubfolders.reduce((s, c) => s + c.file_count, 0);
     if (zoneFilter !== 'all' && totalFiles === 0) return null;
     if (q && !folderMatch && totalFiles === 0) return null;
     return {
       ...node,
       folders: matchedSubfolders,
-      files: matchedFiles,
-      note_count: zoneFilter === 'all' && !q ? node.note_count : totalNotes,
       file_count: zoneFilter === 'all' && !q ? node.file_count : totalFiles,
     };
   };
   return folders.map(visit).filter(Boolean) as FolderNode[];
 }
 
-function SidebarTreeBranch({
+function SidebarTreeBranchRow({
   node,
   depth,
-  activeSlug,
+  selectedBranchId,
   expanded,
   isFiltering,
-  pageLimits,
-  onToggle,
-  onShowMore,
+  onToggleExpand,
+  onSelectBranch,
 }: {
   node: KnowledgeTreeNode;
   depth: number;
-  activeSlug?: string;
+  selectedBranchId: string | null;
   expanded: Record<string, boolean>;
   isFiltering: boolean;
-  pageLimits: Record<string, number>;
-  onToggle: (id: string, currentlyOpen: boolean) => void;
-  onShowMore: (id: string, total: number) => void;
+  onToggleExpand: (id: string, currentlyOpen: boolean) => void;
+  onSelectBranch: (id: string) => void;
 }) {
+  const hasSubBranches = node.children.length > 0;
   const isOpen = isFiltering ? true : (expanded[node.id] ?? depth === 0);
+  const isSelected = selectedBranchId === node.id;
   const dotColor = colorForDomain(node.id, node.color);
-  const hasInside = node.children.length > 0 || node.notes.length > 0;
-  const limit = pageLimits[node.id] ?? BRANCH_PAGE_SIZE;
-  const visibleNotes = isOpen ? node.notes.slice(0, limit) : [];
-  const remaining = Math.max(0, node.notes.length - visibleNotes.length);
 
   return (
-    <UiCollapsible open={isOpen} onOpenChange={() => onToggle(node.id, isOpen)}>
-      <UiCollapsibleTrigger
-        className="tree-row"
-        style={{ paddingLeft: `${8 + depth * 14}px` }}
+    <div className="hierarchy-branch">
+      <div
+        className={`tree-row hierarchy-row ${isSelected ? 'active' : ''}`}
+        style={{ paddingLeft: `${6 + depth * 12}px` }}
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectBranch(node.id)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectBranch(node.id);
+          } else if (e.key === 'ArrowRight' && hasSubBranches && !isOpen) {
+            e.preventDefault();
+            onToggleExpand(node.id, false);
+          } else if (e.key === 'ArrowLeft' && hasSubBranches && isOpen) {
+            e.preventDefault();
+            onToggleExpand(node.id, true);
+          }
+        }}
       >
-        <span style={{ display: 'inline-flex', width: 14, color: 'var(--ink-3)', flexShrink: 0 }}>
-          {hasInside ? (isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />) : null}
-        </span>
+        <button
+          type="button"
+          className="hierarchy-chevron-btn"
+          tabIndex={-1}
+          aria-label={isOpen ? `Collapse ${node.label}` : `Expand ${node.label}`}
+          style={{ visibility: hasSubBranches ? 'visible' : 'hidden' }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (hasSubBranches) onToggleExpand(node.id, isOpen);
+          }}
+        >
+          {isOpen ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
+        </button>
         <span className="domain-dot" style={{ background: dotColor }} />
         <span className="tree-label" title={node.description || node.label}>
           {node.label}
@@ -182,179 +188,109 @@ function SidebarTreeBranch({
           />
         )}
         <span className="tree-count tabular">{node.note_count}</span>
-      </UiCollapsibleTrigger>
+      </div>
 
-      <UiCollapsiblePanel>
-        {isOpen && (
-          <>
-            {node.children.map((child) => (
-              <SidebarTreeBranch
-                key={child.id}
-                node={child}
-                depth={depth + 1}
-                activeSlug={activeSlug}
-                expanded={expanded}
-                isFiltering={isFiltering}
-                pageLimits={pageLimits}
-                onToggle={onToggle}
-                onShowMore={onShowMore}
-              />
-            ))}
-            {visibleNotes.map((n) => (
-              <Link
-                key={`${node.id}-${n.id || n.slug}`}
-                to={`/n/${encodeURIComponent(n.slug)}`}
-                className={`tree-note-link ${activeSlug === n.slug ? 'active' : ''}`}
-                style={{ paddingLeft: `${28 + depth * 14}px` }}
-                title={n.rel_path || n.title}
-              >
-                <IconFile size={12} />
-                <span className="tree-label">{n.title}</span>
-                {n.security_zone === 'public' ? <IconGlobe size={11} /> : <IconLock size={11} />}
-              </Link>
-            ))}
-            {remaining > 0 && (
-              <div className="tree-show-more-row" style={{ paddingLeft: `${28 + depth * 14}px` }}>
-                <button
-                  type="button"
-                  className="tree-show-more-btn mono tabular"
-                  onClick={() => onShowMore(node.id, node.notes.length)}
-                >
-                  Show {Math.min(BRANCH_PAGE_SIZE, remaining)} more ({remaining} left)
-                </button>
-              </div>
-            )}
-          </>
-        )}
-      </UiCollapsiblePanel>
-    </UiCollapsible>
-  );
-}
-
-function SidebarFolderFileLink({
-  file,
-  paddingLeft,
-  activeSlug,
-  activeCanvasSlug,
-}: {
-  file: FolderFileItem;
-  paddingLeft: number;
-  activeSlug?: string;
-  activeCanvasSlug?: string;
-}) {
-  const isCanvas = file.kind === 'canvas';
-  const to = isCanvas
-    ? `/canvas/${encodeURIComponent(file.slug)}`
-    : `/n/${encodeURIComponent(file.slug)}`;
-  const isActive = isCanvas ? activeCanvasSlug === file.slug : activeSlug === file.slug;
-  const displayLabel = isCanvas ? file.name : file.title || file.name.replace(/\.md$/i, '');
-
-  return (
-    <Link
-      to={to}
-      className={`tree-note-link ${isActive ? 'active' : ''}`}
-      style={{ paddingLeft: `${paddingLeft}px` }}
-      title={file.rel_path || file.name}
-    >
-      {isCanvas ? <IconCanvas size={12} /> : <IconFile size={12} />}
-      <span className="tree-label">{displayLabel}</span>
-      {isCanvas ? (
-        <span className="folder-file-ext mono">canvas</span>
-      ) : file.security_zone === 'public' ? (
-        <IconGlobe size={11} />
-      ) : (
-        <IconLock size={11} />
+      {hasSubBranches && isOpen && (
+        <div className="hierarchy-children">
+          {node.children.map((child) => (
+            <SidebarTreeBranchRow
+              key={child.id}
+              node={child}
+              depth={depth + 1}
+              selectedBranchId={selectedBranchId}
+              expanded={expanded}
+              isFiltering={isFiltering}
+              onToggleExpand={onToggleExpand}
+              onSelectBranch={onSelectBranch}
+            />
+          ))}
+        </div>
       )}
-    </Link>
+    </div>
   );
 }
 
-function SidebarFolderBranch({
+function SidebarFolderRow({
   node,
   depth,
-  activeSlug,
-  activeCanvasSlug,
+  selectedFolderPath,
   expanded,
   isFiltering,
-  pageLimits,
-  onToggle,
-  onShowMore,
+  onToggleExpand,
+  onSelectFolder,
 }: {
   node: FolderNode;
   depth: number;
-  activeSlug?: string;
-  activeCanvasSlug?: string;
+  selectedFolderPath: string | null;
   expanded: Record<string, boolean>;
   isFiltering: boolean;
-  pageLimits: Record<string, number>;
-  onToggle: (path: string, currentlyOpen: boolean) => void;
-  onShowMore: (path: string, total: number) => void;
+  onToggleExpand: (path: string, currentlyOpen: boolean) => void;
+  onSelectFolder: (path: string) => void;
 }) {
+  const hasSubfolders = node.folders.length > 0;
   const isOpen = isFiltering ? true : (expanded[node.path] ?? false);
-  const hasInside = node.folders.length > 0 || node.files.length > 0;
-  const limit = pageLimits[node.path] ?? BRANCH_PAGE_SIZE;
-  const visibleFiles = isOpen ? node.files.slice(0, limit) : [];
-  const remaining = Math.max(0, node.files.length - visibleFiles.length);
+  const isSelected = selectedFolderPath === node.path;
 
   return (
-    <UiCollapsible open={isOpen} onOpenChange={() => onToggle(node.path, isOpen)}>
-      <UiCollapsibleTrigger
-        className="tree-row"
-        style={{ paddingLeft: `${8 + depth * 14}px` }}
+    <div className="hierarchy-branch">
+      <div
+        className={`tree-row hierarchy-row ${isSelected ? 'active' : ''}`}
+        style={{ paddingLeft: `${6 + depth * 12}px` }}
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectFolder(node.path)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectFolder(node.path);
+          } else if (e.key === 'ArrowRight' && hasSubfolders && !isOpen) {
+            e.preventDefault();
+            onToggleExpand(node.path, false);
+          } else if (e.key === 'ArrowLeft' && hasSubfolders && isOpen) {
+            e.preventDefault();
+            onToggleExpand(node.path, true);
+          }
+        }}
       >
-        <span style={{ display: 'inline-flex', width: 14, color: 'var(--ink-3)', flexShrink: 0 }}>
-          {hasInside ? (isOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />) : null}
-        </span>
+        <button
+          type="button"
+          className="hierarchy-chevron-btn"
+          tabIndex={-1}
+          aria-label={isOpen ? `Collapse ${node.name}` : `Expand ${node.name}`}
+          style={{ visibility: hasSubfolders ? 'visible' : 'hidden' }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (hasSubfolders) onToggleExpand(node.path, isOpen);
+          }}
+        >
+          {isOpen ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
+        </button>
         <span className="folder-icon" aria-hidden="true">
-          {isOpen ? <IconFolderOpen size={13} /> : <IconFolder size={13} />}
+          {isSelected || isOpen ? <IconFolderOpen size={13} /> : <IconFolder size={13} />}
         </span>
         <span className="tree-label" title={node.path}>
           {node.name}
         </span>
         <span className="tree-count tabular">{node.file_count}</span>
-      </UiCollapsibleTrigger>
+      </div>
 
-      <UiCollapsiblePanel>
-        {isOpen && (
-          <>
-            {node.folders.map((sub) => (
-              <SidebarFolderBranch
-                key={sub.path}
-                node={sub}
-                depth={depth + 1}
-                activeSlug={activeSlug}
-                activeCanvasSlug={activeCanvasSlug}
-                expanded={expanded}
-                isFiltering={isFiltering}
-                pageLimits={pageLimits}
-                onToggle={onToggle}
-                onShowMore={onShowMore}
-              />
-            ))}
-            {visibleFiles.map((file) => (
-              <SidebarFolderFileLink
-                key={`${node.path}-${file.kind}-${file.id || file.slug}-${file.rel_path}`}
-                file={file}
-                paddingLeft={28 + depth * 14}
-                activeSlug={activeSlug}
-                activeCanvasSlug={activeCanvasSlug}
-              />
-            ))}
-            {remaining > 0 && (
-              <div className="tree-show-more-row" style={{ paddingLeft: `${28 + depth * 14}px` }}>
-                <button
-                  type="button"
-                  className="tree-show-more-btn mono tabular"
-                  onClick={() => onShowMore(node.path, node.files.length)}
-                >
-                  Show {Math.min(BRANCH_PAGE_SIZE, remaining)} more ({remaining} left)
-                </button>
-              </div>
-            )}
-          </>
-        )}
-      </UiCollapsiblePanel>
-    </UiCollapsible>
+      {hasSubfolders && isOpen && (
+        <div className="hierarchy-children">
+          {node.folders.map((sub) => (
+            <SidebarFolderRow
+              key={sub.path}
+              node={sub}
+              depth={depth + 1}
+              selectedFolderPath={selectedFolderPath}
+              expanded={expanded}
+              isFiltering={isFiltering}
+              onToggleExpand={onToggleExpand}
+              onSelectFolder={onSelectFolder}
+            />
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -367,6 +303,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     toggleTheme,
     sidebarOpen,
     setSidebarOpen,
+    childPaneOpen,
+    setChildPaneOpen,
     setCmdOpen,
     setSecurityModalOpen,
     passkeyBannerDismissed,
@@ -376,115 +314,66 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     treeLoading,
     folders,
     foldersLoading,
+    trashCount,
     toasts,
     pushToast,
     dismissToast,
     bumpDataVersion,
   } = useBrain();
   const { route } = useRouter();
+
   const [explorerMode, setExplorerMode] = useState<'tree' | 'folders'>('tree');
   const [filterText, setFilterText] = useState('');
   const deferredFilter = useDeferredValue(filterText);
   const [zoneFilter, setZoneFilter] = useState<'all' | 'public' | 'private'>('all');
   const [expandedTree, setExpandedTree] = useState<Record<string, boolean>>({});
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
-  const [treePageLimits, setTreePageLimits] = useState<Record<string, number>>({});
-  const [folderPageLimits, setFolderPageLimits] = useState<Record<string, number>>({});
+  const [childSelection, setChildSelection] = useState<ChildPaneSelection>({ kind: 'recents' });
   const [enrollingBanner, setEnrollingBanner] = useState(false);
 
-  const activeSlug = route.name === 'note' ? route.slug : undefined;
-  const activeCanvasSlug = route.name === 'canvas' ? route.slug : undefined;
   const effectiveZone = auth.is_owner ? zoneFilter : 'all';
   const isFiltering = deferredFilter.trim().length > 0;
 
-  useEffect(() => {
-    setTreePageLimits({});
-    setFolderPageLimits({});
-  }, [deferredFilter, effectiveZone]);
+  const openSelection = (next: ChildPaneSelection) => {
+    setChildSelection(next);
+    setChildPaneOpen(true);
+  };
 
-  // Separate canonical taxonomy branches from unclassified notes so we never double-render
-  // and always surface unclassified notes in an expandable Inbox / Unclassified section.
-  const { filteredRoots, filteredUnclassified } = useMemo(() => {
+  const { filteredRoots, unclassifiedCount } = useMemo(() => {
     if (!tree) {
-      return { filteredRoots: [] as KnowledgeTreeNode[], filteredUnclassified: [] as TreeNoteItem[] };
+      return { filteredRoots: [] as KnowledgeTreeNode[], unclassifiedCount: 0 };
     }
     const taxonomyRoots: KnowledgeTreeNode[] = [];
-    const unclassifiedMap = new Map<string, TreeNoteItem>();
+    const unclassifiedIds = new Set<string>();
 
     for (const root of tree.roots) {
       if (root.id === 'unclassified') {
-        for (const n of root.notes) {
-          unclassifiedMap.set(n.id || n.slug, n);
-        }
+        for (const n of root.notes) unclassifiedIds.add(n.id || n.slug);
       } else {
         taxonomyRoots.push(root);
       }
     }
     for (const n of tree.unclassified_notes ?? []) {
-      const key = n.id || n.slug;
-      if (!unclassifiedMap.has(key)) {
-        unclassifiedMap.set(key, n);
-      }
+      unclassifiedIds.add(n.id || n.slug);
     }
 
-    const roots = filterTreeNodes(taxonomyRoots, deferredFilter, effectiveZone);
-    const q = deferredFilter.trim().toLowerCase();
-    const labelMatch = !q || 'inbox / unclassified'.includes(q) || 'vault / other'.includes(q);
-    const unclassified = Array.from(unclassifiedMap.values()).filter((n) => {
-      if (effectiveZone !== 'all' && n.security_zone !== effectiveZone) return false;
-      if (!q) return true;
-      return labelMatch || matchesTreeNote(n, q);
-    });
-
-    return { filteredRoots: roots, filteredUnclassified: unclassified };
+    const roots = filterTreeHierarchy(taxonomyRoots, deferredFilter, effectiveZone);
+    return { filteredRoots: roots, unclassifiedCount: unclassifiedIds.size };
   }, [tree, deferredFilter, effectiveZone]);
 
-  const { filteredFolderTree, filteredRootFiles } = useMemo(() => {
-    if (!folders) {
-      return { filteredFolderTree: [] as FolderNode[], filteredRootFiles: [] as FolderFileItem[] };
-    }
-    const nextFolders = filterFolderNodes(folders.folders, deferredFilter, effectiveZone);
-    const q = deferredFilter.trim().toLowerCase();
-    const nextRootFiles = folders.root_files.filter((f) => {
-      if (effectiveZone !== 'all' && f.security_zone !== effectiveZone) return false;
-      if (!q) return true;
-      return matchesFolderFile(f, q);
-    });
-    return { filteredFolderTree: nextFolders, filteredRootFiles: nextRootFiles };
+  const filteredFolderTree = useMemo(() => {
+    if (!folders) return [] as FolderNode[];
+    return filterFolderHierarchy(folders.folders, deferredFilter, effectiveZone);
   }, [folders, deferredFilter, effectiveZone]);
 
-  const treeFilteredCount = useMemo(
-    () =>
-      filteredRoots.reduce((sum, r) => sum + r.note_count, 0) + filteredUnclassified.length,
-    [filteredRoots, filteredUnclassified],
-  );
+  const rootFilesCount = folders?.root_files.length ?? 0;
 
-  const foldersFilteredCount = useMemo(
-    () =>
-      filteredFolderTree.reduce((sum, f) => sum + f.file_count, 0) + filteredRootFiles.length,
-    [filteredFolderTree, filteredRootFiles],
-  );
-
-  const toggleTreeNode = (id: string, currentlyOpen: boolean) => {
+  const toggleTreeExpand = (id: string, currentlyOpen: boolean) => {
     setExpandedTree((prev) => ({ ...prev, [id]: !currentlyOpen }));
   };
 
-  const toggleFolderNode = (path: string, currentlyOpen: boolean) => {
+  const toggleFolderExpand = (path: string, currentlyOpen: boolean) => {
     setExpandedFolders((prev) => ({ ...prev, [path]: !currentlyOpen }));
-  };
-
-  const showMoreTreeNotes = (id: string, total: number) => {
-    setTreePageLimits((prev) => ({
-      ...prev,
-      [id]: Math.min(total, (prev[id] ?? BRANCH_PAGE_SIZE) + BRANCH_PAGE_SIZE),
-    }));
-  };
-
-  const showMoreFolderFiles = (path: string, total: number) => {
-    setFolderPageLimits((prev) => ({
-      ...prev,
-      [path]: Math.min(total, (prev[path] ?? BRANCH_PAGE_SIZE) + BRANCH_PAGE_SIZE),
-    }));
   };
 
   const handleQuickEnrollPasskey = async () => {
@@ -537,46 +426,45 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const showPasskeyPrompt =
     auth.authenticated && (auth.passkey_count ?? 0) === 0 && !passkeyBannerDismissed;
 
-  const isUnclassifiedOpen = isFiltering ? true : (expandedTree.__unclassified ?? false);
-  const unclassifiedLimit = treePageLimits.__unclassified ?? BRANCH_PAGE_SIZE;
-  const visibleUnclassified = isUnclassifiedOpen
-    ? filteredUnclassified.slice(0, unclassifiedLimit)
-    : [];
-  const remainingUnclassified = Math.max(
-    0,
-    filteredUnclassified.length - visibleUnclassified.length,
-  );
-
-  const rootFilesLimit = folderPageLimits.__root_files ?? BRANCH_PAGE_SIZE;
-  const visibleRootFiles = filteredRootFiles.slice(0, rootFilesLimit);
-  const remainingRootFiles = Math.max(0, filteredRootFiles.length - visibleRootFiles.length);
-
   const headerCountLabel =
     explorerMode === 'tree'
       ? tree
-        ? isFiltering || effectiveZone !== 'all'
-          ? `${treeFilteredCount.toLocaleString()} / ${tree.total_notes.toLocaleString()} notes`
-          : `${tree.total_notes.toLocaleString()} notes`
+        ? `${tree.total_notes.toLocaleString()} notes`
         : '—'
       : folders
-        ? isFiltering || effectiveZone !== 'all'
-          ? `${foldersFilteredCount.toLocaleString()} / ${folders.total_files.toLocaleString()} files`
-          : `${folders.total_files.toLocaleString()} files`
-        : tree
-          ? `${tree.total_notes.toLocaleString()} notes`
-          : '—';
+        ? `${folders.total_files.toLocaleString()} files`
+        : '—';
+
+  const selectedBranchId =
+    childPaneOpen && childSelection.kind === 'tree' ? childSelection.branchId : null;
+  const selectedFolderPath =
+    childPaneOpen && childSelection.kind === 'folder' ? childSelection.folderPath : null;
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-left">
-          <UiTooltip label="Toggle Vault Explorer sidebar">
+          <UiTooltip label="Toggle Primary Sidebar (Pane 1)">
             <UiButton
               size="icon"
-              aria-label="Toggle Vault Explorer sidebar"
+              variant={sidebarOpen ? 'default' : 'ghost'}
+              aria-label="Toggle Primary Sidebar"
+              aria-pressed={sidebarOpen}
               onClick={() => setSidebarOpen((o) => !o)}
             >
-              <IconSidebar size={16} />
+              <IconSidebar size={15} />
+            </UiButton>
+          </UiTooltip>
+
+          <UiTooltip label={childPaneOpen ? 'Collapse Child File List (Pane 2)' : 'Expand Child File List (Pane 2)'}>
+            <UiButton
+              size="icon"
+              variant={childPaneOpen ? 'default' : 'ghost'}
+              aria-label="Toggle Child File Sidebar"
+              aria-pressed={childPaneOpen}
+              onClick={() => setChildPaneOpen((o) => !o)}
+            >
+              <IconPanelChild size={15} />
             </UiButton>
           </UiTooltip>
 
@@ -589,6 +477,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link to="/" className={`nav-pill ${route.name === 'home' ? 'active' : ''}`}>
               <IconHome size={14} />
               <span>Dashboard</span>
+            </Link>
+            <Link to="/browse" className={`nav-pill ${route.name === 'browse' ? 'active' : ''}`}>
+              <IconColumns size={14} />
+              <span>Browse</span>
             </Link>
             <Link to="/tree" className={`nav-pill ${route.name === 'tree' ? 'active' : ''}`}>
               <IconTree size={14} />
@@ -607,6 +499,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </Link>
             {auth.is_owner && (
               <>
+                <Link
+                  to="/studio/hygiene"
+                  className={`nav-pill ${route.name === 'studio-hygiene' ? 'active' : ''}`}
+                >
+                  <IconClean size={14} />
+                  <span>Hygiene</span>
+                  {trashCount > 0 && <span className="nav-badge mono tabular">{trashCount}</span>}
+                </Link>
                 <Link
                   to="/studio/triage"
                   className={`nav-pill ${route.name === 'studio-triage' ? 'active' : ''}`}
@@ -684,8 +584,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <div style={{ fontWeight: 600, fontSize: 13.5 }}>
                   {auth.email || 'Vault Owner'}
                 </div>
-                <div className="mono tabular" style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}>
-                  {auth.passkey_count ?? 0} passkey{(auth.passkey_count ?? 0) === 1 ? '' : 's'} · {auth.auth_method || 'session'}
+                <div
+                  className="mono tabular"
+                  style={{ fontSize: 11, color: 'var(--ink-3)', marginTop: 2 }}
+                >
+                  {auth.passkey_count ?? 0} passkey{(auth.passkey_count ?? 0) === 1 ? '' : 's'} ·{' '}
+                  {auth.auth_method || 'session'}
                 </div>
               </div>
               <div className="account-popover-actions">
@@ -713,6 +617,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <aside
           className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}
           aria-label={explorerMode === 'tree' ? 'Knowledge Tree' : 'Vault Folders'}
+          data-pane="primary-sidebar"
         >
           <div className="sidebar-header">
             <div className="sidebar-title-row">
@@ -745,10 +650,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <input
                 type="search"
                 className="sidebar-filter-input"
-                placeholder="Filter branches or notes..."
+                placeholder={explorerMode === 'tree' ? 'Filter branches...' : 'Filter folders...'}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
-                aria-label="Filter branches, folders or notes"
+                aria-label="Filter hierarchy"
               />
               {filterText.length > 0 && (
                 <button
@@ -779,168 +684,147 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="sidebar-scroll">
+            <div className="sidebar-shortcuts">
+              <button
+                type="button"
+                className={`tree-row ${
+                  childPaneOpen && childSelection.kind === 'recents' ? 'active' : ''
+                }`}
+                onClick={() => openSelection({ kind: 'recents' })}
+                data-shortcut="recents"
+              >
+                <IconClock size={13} />
+                <span className="tree-label">Recents</span>
+              </button>
+
+              <Link
+                to="/browse"
+                className={`tree-row ${route.name === 'browse' ? 'active' : ''}`}
+                data-shortcut="miller"
+              >
+                <IconColumns size={13} />
+                <span className="tree-label">Miller Columns</span>
+              </Link>
+
+              {auth.is_owner && (
+                <Link
+                  to="/studio/hygiene"
+                  className={`tree-row ${route.name === 'studio-hygiene' ? 'active' : ''}`}
+                  data-shortcut="hygiene"
+                >
+                  <IconClean size={13} />
+                  <span className="tree-label">Vault Hygiene &amp; Trash</span>
+                  <span
+                    className={`trash-count-pill mono tabular ${trashCount > 0 ? 'has-items' : ''}`}
+                    title={`${trashCount} item${trashCount === 1 ? '' : 's'} in 30-day Trash Bin`}
+                  >
+                    {trashCount}
+                  </span>
+                </Link>
+              )}
+            </div>
+
+            <div className="sidebar-section-label">
+              {explorerMode === 'tree' ? 'Hierarchy · Branches' : 'Hierarchy · Folders'}
+            </div>
+
             {explorerMode === 'tree' ? (
               treeLoading && !tree ? (
-                <div style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ padding: '10px 8px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <DitherSkeleton height={12} width="78%" />
                   <DitherSkeleton height={12} width="64%" />
                   <DitherSkeleton height={12} width="86%" />
                 </div>
-              ) : filteredRoots.length === 0 && filteredUnclassified.length === 0 ? (
-                <div style={{ padding: '14px 10px', color: 'var(--ink-3)', fontSize: 12.5 }}>
-                  No matching branches or notes.
+              ) : filteredRoots.length === 0 && unclassifiedCount === 0 ? (
+                <div style={{ padding: '10px 8px', color: 'var(--ink-3)', fontSize: 12 }}>
+                  No matching branches.
                 </div>
               ) : (
-                <>
+                <div className="hierarchy-list" data-explorer="tree-hierarchy">
                   {filteredRoots.map((root) => (
-                    <SidebarTreeBranch
+                    <SidebarTreeBranchRow
                       key={root.id}
                       node={root}
                       depth={0}
-                      activeSlug={activeSlug}
+                      selectedBranchId={selectedBranchId}
                       expanded={expandedTree}
                       isFiltering={isFiltering}
-                      pageLimits={treePageLimits}
-                      onToggle={toggleTreeNode}
-                      onShowMore={showMoreTreeNotes}
+                      onToggleExpand={toggleTreeExpand}
+                      onSelectBranch={(id) => openSelection({ kind: 'tree', branchId: id })}
                     />
                   ))}
 
-                  {filteredUnclassified.length > 0 && (
-                    <div className="tree-unclassified-section">
-                      <UiCollapsible
-                        open={isUnclassifiedOpen}
-                        onOpenChange={() => toggleTreeNode('__unclassified', isUnclassifiedOpen)}
-                      >
-                        <UiCollapsibleTrigger
-                          className="tree-row"
-                          style={{ paddingLeft: '8px' }}
-                        >
-                          <span style={{ display: 'inline-flex', width: 14, color: 'var(--ink-3)', flexShrink: 0 }}>
-                            {isUnclassifiedOpen ? (
-                              <IconChevronDown size={12} />
-                            ) : (
-                              <IconChevronRight size={12} />
-                            )}
-                          </span>
-                          <span className="folder-icon" aria-hidden="true">
-                            <IconInbox size={13} />
-                          </span>
-                          <span className="tree-label">Inbox / Unclassified</span>
-                          <span className="tree-count tabular">{filteredUnclassified.length}</span>
-                        </UiCollapsibleTrigger>
-
-                        <UiCollapsiblePanel>
-                          {isUnclassifiedOpen && (
-                            <>
-                              {visibleUnclassified.map((n) => (
-                                <Link
-                                  key={`unclassified-${n.id || n.slug}`}
-                                  to={`/n/${encodeURIComponent(n.slug)}`}
-                                  className={`tree-note-link ${activeSlug === n.slug ? 'active' : ''}`}
-                                  style={{ paddingLeft: '28px' }}
-                                  title={n.rel_path || n.title}
-                                >
-                                  <IconFile size={12} />
-                                  <span className="tree-label">{n.title}</span>
-                                  {n.security_zone === 'public' ? (
-                                    <IconGlobe size={11} />
-                                  ) : (
-                                    <IconLock size={11} />
-                                  )}
-                                </Link>
-                              ))}
-                              {remainingUnclassified > 0 && (
-                                <div className="tree-show-more-row" style={{ paddingLeft: '28px' }}>
-                                  <button
-                                    type="button"
-                                    className="tree-show-more-btn mono tabular"
-                                    onClick={() =>
-                                      showMoreTreeNotes(
-                                        '__unclassified',
-                                        filteredUnclassified.length,
-                                      )
-                                    }
-                                  >
-                                    Show {Math.min(BRANCH_PAGE_SIZE, remainingUnclassified)} more (
-                                    {remainingUnclassified} left)
-                                  </button>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </UiCollapsiblePanel>
-                      </UiCollapsible>
-                    </div>
+                  {unclassifiedCount > 0 && (
+                    <button
+                      type="button"
+                      className={`tree-row hierarchy-row ${
+                        childPaneOpen && childSelection.kind === 'unclassified' ? 'active' : ''
+                      }`}
+                      style={{ paddingLeft: '22px', marginTop: 4 }}
+                      onClick={() => openSelection({ kind: 'unclassified' })}
+                    >
+                      <IconInbox size={13} />
+                      <span className="tree-label">Inbox / Unclassified</span>
+                      <span className="tree-count tabular">{unclassifiedCount}</span>
+                    </button>
                   )}
-                </>
+                </div>
               )
             ) : foldersLoading && !folders ? (
-              <div style={{ padding: '12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ padding: '10px 8px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <DitherSkeleton height={12} width="72%" />
                 <DitherSkeleton height={12} width="84%" />
                 <DitherSkeleton height={12} width="60%" />
               </div>
-            ) : filteredFolderTree.length === 0 && filteredRootFiles.length === 0 ? (
-              <div style={{ padding: '14px 10px', color: 'var(--ink-3)', fontSize: 12.5 }}>
-                No matching folders or files.
+            ) : filteredFolderTree.length === 0 && rootFilesCount === 0 ? (
+              <div style={{ padding: '10px 8px', color: 'var(--ink-3)', fontSize: 12 }}>
+                No matching folders.
               </div>
             ) : (
-              <div className="folder-explorer-list" data-explorer="folders">
+              <div className="hierarchy-list" data-explorer="folders-hierarchy">
                 {filteredFolderTree.map((folder) => (
-                  <SidebarFolderBranch
+                  <SidebarFolderRow
                     key={folder.path}
                     node={folder}
                     depth={0}
-                    activeSlug={activeSlug}
-                    activeCanvasSlug={activeCanvasSlug}
+                    selectedFolderPath={selectedFolderPath}
                     expanded={expandedFolders}
                     isFiltering={isFiltering}
-                    pageLimits={folderPageLimits}
-                    onToggle={toggleFolderNode}
-                    onShowMore={showMoreFolderFiles}
+                    onToggleExpand={toggleFolderExpand}
+                    onSelectFolder={(path) => openSelection({ kind: 'folder', folderPath: path })}
                   />
                 ))}
-                {visibleRootFiles.map((file) => (
-                  <SidebarFolderFileLink
-                    key={`root-${file.kind}-${file.id || file.slug}-${file.rel_path}`}
-                    file={file}
-                    paddingLeft={14}
-                    activeSlug={activeSlug}
-                    activeCanvasSlug={activeCanvasSlug}
-                  />
-                ))}
-                {remainingRootFiles > 0 && (
-                  <div className="tree-show-more-row" style={{ paddingLeft: '14px' }}>
-                    <button
-                      type="button"
-                      className="tree-show-more-btn mono tabular"
-                      onClick={() =>
-                        showMoreFolderFiles('__root_files', filteredRootFiles.length)
-                      }
-                    >
-                      Show {Math.min(BRANCH_PAGE_SIZE, remainingRootFiles)} more (
-                      {remainingRootFiles} left)
-                    </button>
-                  </div>
+                {rootFilesCount > 0 && (
+                  <button
+                    type="button"
+                    className={`tree-row hierarchy-row ${
+                      childPaneOpen && childSelection.kind === 'vault-root' ? 'active' : ''
+                    }`}
+                    style={{ paddingLeft: '22px', marginTop: 4 }}
+                    onClick={() => openSelection({ kind: 'vault-root' })}
+                  >
+                    <IconFolder size={13} />
+                    <span className="tree-label">Vault Root Files</span>
+                    <span className="tree-count tabular">{rootFilesCount}</span>
+                  </button>
                 )}
               </div>
             )}
 
             <div className="sidebar-section-label">Spatial Views</div>
             <Link to="/tree" className={`tree-row ${route.name === 'tree' ? 'active' : ''}`}>
-              <IconTree size={14} />
+              <IconTree size={13} />
               <span className="tree-label">Interactive D3 Tree</span>
             </Link>
             <Link to="/graph" className={`tree-row ${route.name === 'graph' ? 'active' : ''}`}>
-              <IconGraph size={14} />
+              <IconGraph size={13} />
               <span className="tree-label">60 FPS Graph View</span>
             </Link>
             <Link
               to="/canvas/knowledge-tree"
               className={`tree-row ${route.name === 'canvas' ? 'active' : ''}`}
             >
-              <IconCanvas size={14} />
+              <IconCanvas size={13} />
               <span className="tree-label">Knowledge Tree.canvas</span>
             </Link>
 
@@ -951,21 +835,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   to="/studio/triage"
                   className={`tree-row ${route.name === 'studio-triage' ? 'active' : ''}`}
                 >
-                  <IconSpark size={14} />
+                  <IconSpark size={13} />
                   <span className="tree-label">Jev Triage Console</span>
                 </Link>
                 <Link
                   to="/studio/agents"
                   className={`tree-row ${route.name === 'studio-agents' ? 'active' : ''}`}
                 >
-                  <IconBot size={14} />
+                  <IconBot size={13} />
                   <span className="tree-label">Agent Memory &amp; Git</span>
                 </Link>
                 <Link
                   to="/studio/conflicts"
                   className={`tree-row ${route.name === 'studio-conflicts' ? 'active' : ''}`}
                 >
-                  <IconAlert size={14} />
+                  <IconAlert size={13} />
                   <span className="tree-label">Conflict Forks</span>
                 </Link>
               </>
@@ -974,6 +858,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <SidebarDeviceWidget />
         </aside>
+
+        <ChildNoteList
+          selection={childSelection}
+          open={childPaneOpen}
+          zoneFilter={effectiveZone}
+          onSelect={openSelection}
+          onClose={() => setChildPaneOpen(false)}
+        />
 
         <main className="main-content">
           {showPasskeyPrompt && (
@@ -1022,10 +914,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="toast-stack" role="status" aria-live="polite">
           {toasts.map((t) => (
             <div key={t.id} className={`toast ${t.kind}`}>
-              <div style={{ flex: 1 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 600 }}>{t.title}</div>
                 {t.detail && (
                   <div style={{ color: 'var(--ink-2)', fontSize: 12, marginTop: 2 }}>{t.detail}</div>
+                )}
+                {t.action && (
+                  <button
+                    type="button"
+                    className="toast-action-btn"
+                    onClick={() => {
+                      const fn = t.action?.onClick;
+                      dismissToast(t.id);
+                      if (fn) void fn();
+                    }}
+                  >
+                    {t.action.label}
+                  </button>
                 )}
               </div>
               <button

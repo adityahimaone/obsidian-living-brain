@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::{
     Router, middleware,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use tokio::sync::mpsc;
 use tower_http::compression::CompressionLayer;
@@ -19,7 +19,7 @@ use tower_http::trace::TraceLayer;
 use brain_core::{BrainConfig, BrainDb, BrainResult, GitHistorian};
 
 use crate::auth::auth_cache_middleware;
-use crate::background::{spawn_jev_worker, spawn_tree_projector};
+use crate::background::{spawn_jev_worker, spawn_trash_sweeper, spawn_tree_projector};
 use crate::state::AppState;
 
 /// Initialize `AppState` and spawn background Jev, Tree/Canvas projector, and Git Historian workers.
@@ -36,6 +36,7 @@ pub fn init_runtime_state(
     let state = AppState::new(config, db, git_tx, jev_tx, tree_tx)?;
     spawn_jev_worker(Arc::clone(&state), jev_rx);
     spawn_tree_projector(Arc::clone(&state), tree_rx, tree_debounce);
+    spawn_trash_sweeper(Arc::clone(&state));
     Ok(state)
 }
 
@@ -85,9 +86,18 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
             "/api/notes",
             get(web::api::get_notes).post(web::api::post_create_note),
         )
+        .route("/api/notes/recent", get(web::api::get_recent_notes))
+        .route("/api/notes/bulk-trash", post(web::api::post_bulk_trash))
+        .route("/api/notes/bulk-move", post(web::api::post_bulk_move))
         .route(
             "/api/notes/{slug}",
-            get(web::api::get_note_by_slug).put(web::api::put_note_by_slug),
+            get(web::api::get_note_by_slug)
+                .put(web::api::put_note_by_slug)
+                .delete(web::api::delete_note_by_slug),
+        )
+        .route(
+            "/api/notes/{slug}/rename",
+            patch(web::api::patch_rename_note),
         )
         .route("/api/tree", get(web::api::get_tree))
         .route("/api/folders", get(web::api::get_folders))
@@ -120,6 +130,27 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/studio/git/revert",
             post(web::api::studio_post_git_revert),
+        )
+        .route(
+            "/api/studio/hygiene/scan",
+            post(web::api::studio_post_hygiene_scan),
+        )
+        .route(
+            "/api/studio/hygiene/preview",
+            get(web::api::studio_get_hygiene_preview),
+        )
+        .route("/api/studio/trash", get(web::api::studio_get_trash))
+        .route(
+            "/api/studio/trash/empty",
+            post(web::api::studio_post_trash_empty),
+        )
+        .route(
+            "/api/studio/trash/{id}",
+            delete(web::api::studio_delete_trash_item),
+        )
+        .route(
+            "/api/studio/trash/{id}/restore",
+            post(web::api::studio_post_trash_restore),
         )
         // Embedded brain-web SPA + <1ms Rust HTML/OG injection on `/n/:slug`
         .fallback(web::static_embed::serve_spa_or_asset)

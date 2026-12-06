@@ -27,6 +27,16 @@ pub struct TreeNoteBrief {
     #[serde(default = "default_private_zone")]
     pub security_zone: SecurityZone,
     pub is_primary: bool,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub word_count: usize,
+    #[serde(default)]
+    pub backlink_count: usize,
+    #[serde(default)]
+    pub size_bytes: usize,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +108,11 @@ pub fn build_tree(
             note_type: n.note_type,
             security_zone: n.security_zone,
             is_primary: true,
+            excerpt: n.excerpt,
+            word_count: n.word_count,
+            backlink_count: n.backlink_count,
+            size_bytes: n.size_bytes,
+            updated_at: n.updated_at,
         })
         .collect();
 
@@ -183,6 +198,11 @@ fn build_subtree(
                 note_type: r.note_type,
                 security_zone: r.security_zone,
                 is_primary: r.is_primary,
+                excerpt: r.excerpt,
+                word_count: r.word_count,
+                backlink_count: r.backlink_count,
+                size_bytes: r.size_bytes,
+                updated_at: r.updated_at,
             });
         }
     }
@@ -580,6 +600,16 @@ pub struct FolderFileItem {
     pub rel_path: String,
     pub tree_path: Option<String>,
     pub security_zone: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub word_count: usize,
+    #[serde(default)]
+    pub backlink_count: usize,
+    #[serde(default)]
+    pub size_bytes: usize,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,6 +735,19 @@ pub fn collect_vault_canvases(vault_dir: &Path, access: &AccessScope) -> Vec<Fol
             continue;
         }
         let title = name.strip_suffix(".canvas").unwrap_or(name).to_string();
+        let (size_bytes, updated_at) = entry
+            .metadata()
+            .ok()
+            .map(|m| {
+                let sz = m.len() as usize;
+                let ts = m
+                    .modified()
+                    .ok()
+                    .map(|st| chrono::DateTime::<chrono::Utc>::from(st).to_rfc3339())
+                    .unwrap_or_default();
+                (sz, ts)
+            })
+            .unwrap_or((0, String::new()));
         out.push(FolderFileItem {
             kind: "canvas".to_string(),
             id: None,
@@ -714,6 +757,11 @@ pub fn collect_vault_canvases(vault_dir: &Path, access: &AccessScope) -> Vec<Fol
             rel_path,
             tree_path: None,
             security_zone: zone.as_str().to_string(),
+            excerpt: String::new(),
+            word_count: 0,
+            backlink_count: 0,
+            size_bytes,
+            updated_at,
         });
     }
 
@@ -754,6 +802,11 @@ pub fn build_folder_tree_from_items(
             rel_path: trimmed.to_string(),
             tree_path: n.tree_path,
             security_zone: n.security_zone.as_str().to_string(),
+            excerpt: n.excerpt,
+            word_count: n.word_count,
+            backlink_count: n.backlink_count,
+            size_bytes: n.size_bytes,
+            updated_at: n.updated_at,
         };
         if parts.len() <= 1 {
             root.files.push(item);

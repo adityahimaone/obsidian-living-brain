@@ -20,7 +20,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use brain_core::{
-    Actor, DomainEvent, SecurityZone, WriteRequest,
+    Actor, BrainError, DomainEvent, SecurityZone, WriteRequest,
     db::{AccessScope, NoteRecord, SearchMode, SearchQuery},
     domain::{
         frontmatter::{
@@ -29,9 +29,10 @@ use brain_core::{
         taxonomy::TaxonomyManifest,
         zone::ZoneGatekeeper,
     },
+    hygiene::{preview_vault_file, scan_vault_hygiene},
     jev::{JevDecision, apply_triage_decision},
     parser::ofm::{parse_ofm, scrub_html_for_public},
-    sync_store::{apply_unified_diff, sha256_hex},
+    sync_store::{SyncStore, apply_unified_diff, sha256_hex},
     tree::{TreeNodeView, TreeNoteBrief, build_folder_tree, collect_vault_canvases},
 };
 
@@ -64,6 +65,9 @@ fn note_summary_json(rec: &NoteRecord) -> Value {
         "author_id": rec.author_id,
         "content_sha256": rec.content_sha256,
         "word_count": rec.word_count,
+        "size_bytes": rec.size_bytes,
+        "excerpt": rec.excerpt,
+        "backlink_count": rec.backlink_count,
         "tags": fm.tags,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
@@ -166,6 +170,9 @@ pub fn build_note_detail_json(state: &AppState, rec: &NoteRecord, is_owner: bool
         "author_id": rec.author_id,
         "content_sha256": rec.content_sha256,
         "word_count": rec.word_count,
+        "size_bytes": rec.size_bytes,
+        "excerpt": rec.excerpt,
+        "backlink_count": rec.backlink_count,
         "tags": tags,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
@@ -197,6 +204,11 @@ fn tree_note_brief_to_web_json(n: &TreeNoteBrief) -> Value {
         "note_type": n.note_type,
         "security_zone": n.security_zone.as_str(),
         "is_primary": n.is_primary,
+        "excerpt": n.excerpt,
+        "word_count": n.word_count,
+        "backlink_count": n.backlink_count,
+        "size_bytes": n.size_bytes,
+        "updated_at": n.updated_at,
     })
 }
 
@@ -247,6 +259,7 @@ pub async fn get_health(
             "triage_count": stats.as_ref().map(|s| s.pending_triage).unwrap_or(0),
             "proposal_count": stats.as_ref().map(|s| s.open_proposals).unwrap_or(0),
             "conflict_count": stats.as_ref().map(|s| s.unresolved_conflicts).unwrap_or(0),
+            "trash_count": stats.as_ref().map(|s| s.trash_count).unwrap_or(0),
         }))
     } else {
         Json(serde_json::json!({
@@ -386,6 +399,7 @@ pub async fn post_devices_sync(
 pub struct ListNotesQuery {
     pub tree_path: Option<String>,
     pub zone: Option<String>,
+    pub sort: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -406,6 +420,7 @@ pub async fn get_notes(
         &scope,
         q.tree_path.as_deref(),
         q.zone.as_deref(),
+        q.sort.as_deref(),
         limit,
         offset,
     ) else {
@@ -419,6 +434,37 @@ pub async fn get_notes(
     let out: Vec<Value> = records.iter().map(note_summary_json).collect();
 
     Json(serde_json::json!({ "notes": out })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RecentNotesQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn get_recent_notes(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Query(q): Query<RecentNotesQuery>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    let scope = scope_for(&session);
+    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    match state
+        .db
+        .list_note_records(&scope, None, None, Some("updated"), limit, 0)
+    {
+        Ok(records) => {
+            let out: Vec<Value> = records.iter().map(note_summary_json).collect();
+            Json(serde_json::json!({ "notes": out })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn get_note_by_slug(
@@ -1847,6 +1893,601 @@ pub async fn studio_post_git_revert(
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// --- Full Online Note CRUD & Bulk Operations (ADR-0016 — 401 when unauthenticated) ---
+
+#[derive(Deserialize)]
+pub struct RenameNotePayload {
+    pub new_rel_path: String,
+}
+
+pub async fn patch_rename_note(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Path(slug): Path<String>,
+    Json(payload): Json<RenameNotePayload>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    let Ok(Some(existing)) = state.resolve_note_flexible(&slug, &AccessScope::Owner) else {
+        return zero_leak_not_found();
+    };
+
+    match state
+        .store
+        .rename_or_move_note(&existing.rel_path, &payload.new_rel_path, &Actor::Web)
+    {
+        Ok(outcome) => {
+            let new_slug = outcome.note.as_ref().map(|n| n.slug.clone());
+            let content = state.store.read_raw_file(&outcome.new_rel_path).ok();
+            let sha = content
+                .as_deref()
+                .map(|c| sha256_hex(c.as_bytes()));
+            state.broadcast_delta(
+                outcome.sync_seq,
+                "rename",
+                &outcome.new_rel_path,
+                Some(outcome.old_rel_path.clone()),
+                sha,
+                content,
+                &Actor::Web.as_tag(),
+                None,
+            );
+            state.emit_note_changed(
+                &outcome.new_rel_path,
+                Some(&outcome.old_rel_path),
+                new_slug.as_deref(),
+                outcome.sync_seq,
+                &Actor::Web.as_tag(),
+            );
+            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                reason: format!("rename:{}->{}", outcome.old_rel_path, outcome.new_rel_path),
+            });
+            let _ = state.git_tx.send((
+                Actor::Web,
+                format!("rename {} -> {}", outcome.old_rel_path, outcome.new_rel_path),
+            ));
+            let _ = state.tree_tx.send(format!("rename:{}", outcome.new_rel_path));
+
+            let note_detail = outcome
+                .note
+                .as_ref()
+                .map(|rec| build_note_detail_json(&state, rec, true));
+
+            Json(serde_json::json!({
+                "ok": true,
+                "old_rel_path": outcome.old_rel_path,
+                "new_rel_path": outcome.new_rel_path,
+                "rewritten_links_count": outcome.rewritten_links_count,
+                "sync_seq": outcome.sync_seq,
+                "note": note_detail,
+            }))
+            .into_response()
+        }
+        Err(BrainError::Conflict(msg)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteNoteQuery {
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteNoteBody {
+    pub reason: Option<String>,
+}
+
+pub async fn delete_note_by_slug(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Path(slug): Path<String>,
+    Query(q): Query<DeleteNoteQuery>,
+    body: Option<Json<DeleteNoteBody>>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    let Ok(Some(existing)) = state.resolve_note_flexible(&slug, &AccessScope::Owner) else {
+        return zero_leak_not_found();
+    };
+
+    let reason = body
+        .and_then(|Json(b)| b.reason)
+        .or(q.reason)
+        .unwrap_or_else(|| "manual".to_string());
+
+    match state
+        .store
+        .soft_delete_path(&existing.rel_path, &Actor::Web, &reason)
+    {
+        Ok(outcome) => {
+            state.broadcast_delta(
+                outcome.sync_seq,
+                "delete",
+                &outcome.trashed_item.original_rel_path,
+                None,
+                None,
+                None,
+                &Actor::Web.as_tag(),
+                None,
+            );
+            state.emit_note_deleted(
+                &outcome.trashed_item.original_rel_path,
+                outcome.sync_seq,
+                &Actor::Web.as_tag(),
+                Some(&outcome.trashed_item.id),
+            );
+            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                reason: format!("trash:{}", outcome.trashed_item.original_rel_path),
+            });
+            let _ = state.git_tx.send((
+                Actor::Human(String::new()),
+                format!("trash {}", outcome.trashed_item.original_rel_path),
+            ));
+            let _ = state
+                .tree_tx
+                .send(format!("trash:{}", outcome.trashed_item.original_rel_path));
+
+            Json(serde_json::json!({
+                "ok": true,
+                "deleted_rel_path": outcome.trashed_item.original_rel_path,
+                "sync_seq": outcome.sync_seq,
+                "trashed_item": outcome.trashed_item,
+            }))
+            .into_response()
+        }
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BulkTrashPayload {
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub async fn post_bulk_trash(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<BulkTrashPayload>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("bulk_trash");
+
+    let mut trashed_items = Vec::new();
+    let mut failed = Vec::new();
+
+    for path in payload.paths {
+        match state.store.soft_delete_path(&path, &Actor::Web, reason) {
+            Ok(outcome) => {
+                state.broadcast_delta(
+                    outcome.sync_seq,
+                    "delete",
+                    &outcome.trashed_item.original_rel_path,
+                    None,
+                    None,
+                    None,
+                    &Actor::Web.as_tag(),
+                    None,
+                );
+                state.emit_note_deleted(
+                    &outcome.trashed_item.original_rel_path,
+                    outcome.sync_seq,
+                    &Actor::Web.as_tag(),
+                    Some(&outcome.trashed_item.id),
+                );
+                trashed_items.push(outcome.trashed_item);
+            }
+            Err(err) => {
+                failed.push(serde_json::json!({
+                    "path": path,
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if !trashed_items.is_empty() {
+        let n = trashed_items.len();
+        state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+            reason: format!("bulk_trash:{n}"),
+        });
+        let _ = state.git_tx.send((
+            Actor::Human(String::new()),
+            format!("trash {n} item(s)"),
+        ));
+        let _ = state.tree_tx.send(format!("bulk_trash:{n}"));
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "trashed_count": trashed_items.len(),
+        "trashed_items": trashed_items,
+        "failed": failed,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BulkMovePayload {
+    pub paths: Vec<String>,
+    pub target_dir: String,
+}
+
+pub async fn post_bulk_move(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<BulkMovePayload>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    let raw_target = payload.target_dir.replace('\\', "/");
+    let trimmed_target = raw_target.trim().trim_matches('/');
+    let clean_dir = if trimmed_target.is_empty() {
+        String::new()
+    } else {
+        match SyncStore::sanitize_rel_path(trimmed_target) {
+            Ok(d) => {
+                if ZoneGatekeeper::is_vault_only_path(&d)
+                    || ZoneGatekeeper::is_protected_system_path(&d, false)
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("target_dir is blocked or protected: {d}")
+                        })),
+                    )
+                        .into_response();
+                }
+                d
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let mut moved = Vec::new();
+    let mut failed = Vec::new();
+
+    for path in payload.paths {
+        let clean_src = match SyncStore::sanitize_rel_path(&path) {
+            Ok(p) => p,
+            Err(err) => {
+                failed.push(serde_json::json!({
+                    "path": path,
+                    "error": err.to_string(),
+                }));
+                continue;
+            }
+        };
+        let file_name = clean_src.rsplit('/').next().unwrap_or(&clean_src);
+        let new_rel = if clean_dir.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{clean_dir}/{file_name}")
+        };
+
+        match state
+            .store
+            .rename_or_move_note(&clean_src, &new_rel, &Actor::Web)
+        {
+            Ok(outcome) => {
+                let slug = outcome
+                    .note
+                    .as_ref()
+                    .map(|n| n.slug.clone())
+                    .unwrap_or_else(|| derive_slug(&outcome.new_rel_path));
+                let content = state.store.read_raw_file(&outcome.new_rel_path).ok();
+                let sha = content.as_deref().map(|c| sha256_hex(c.as_bytes()));
+                state.broadcast_delta(
+                    outcome.sync_seq,
+                    "rename",
+                    &outcome.new_rel_path,
+                    Some(outcome.old_rel_path.clone()),
+                    sha,
+                    content,
+                    &Actor::Web.as_tag(),
+                    None,
+                );
+                state.emit_note_changed(
+                    &outcome.new_rel_path,
+                    Some(&outcome.old_rel_path),
+                    Some(&slug),
+                    outcome.sync_seq,
+                    &Actor::Web.as_tag(),
+                );
+                moved.push(serde_json::json!({
+                    "old_rel_path": outcome.old_rel_path,
+                    "new_rel_path": outcome.new_rel_path,
+                    "slug": slug,
+                    "sync_seq": outcome.sync_seq,
+                }));
+            }
+            Err(err) => {
+                failed.push(serde_json::json!({
+                    "path": path,
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if !moved.is_empty() {
+        let n = moved.len();
+        let dest_label = if clean_dir.is_empty() {
+            "/"
+        } else {
+            clean_dir.as_str()
+        };
+        state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+            reason: format!("bulk_move:{n}->{dest_label}"),
+        });
+        let _ = state.git_tx.send((
+            Actor::Human(String::new()),
+            format!("move {n} item(s) -> {dest_label}"),
+        ));
+        let _ = state.tree_tx.send(format!("bulk_move:{n}"));
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "moved_count": moved.len(),
+        "moved": moved,
+        "failed": failed,
+    }))
+    .into_response()
+}
+
+// --- Owner Studio: Automated Vault Hygiene Scanner & 30-Day Trash Bin (STRICT 404 when !is_owner) ---
+
+#[derive(Deserialize, Default)]
+pub struct HygieneScanParams {
+    #[serde(default)]
+    pub include_jev: Option<bool>,
+}
+
+pub async fn studio_post_hygiene_scan(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Query(q): Query<HygieneScanParams>,
+    body: Option<Json<HygieneScanParams>>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    let include_jev = body
+        .and_then(|Json(b)| b.include_jev)
+        .or(q.include_jev)
+        .unwrap_or(false);
+
+    match scan_vault_hygiene(
+        &state.config.vault_dir,
+        &state.db,
+        Some(&state.jev),
+        include_jev,
+    )
+    .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct HygienePreviewQuery {
+    pub path: String,
+}
+
+pub async fn studio_get_hygiene_preview(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Query(q): Query<HygienePreviewQuery>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    match preview_vault_file(&state.config.vault_dir, &state.db, &q.path) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(BrainError::NotFound(_)) | Err(BrainError::VaultOnlyBlocked(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn studio_get_trash(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    match state.db.list_trashed_items() {
+        Ok(items) => {
+            let total_bytes: usize = items.iter().map(|i| i.size_bytes).sum();
+            let total_count = items.len();
+            Json(serde_json::json!({
+                "items": items,
+                "total_count": total_count,
+                "total_bytes": total_bytes,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn studio_post_trash_restore(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    match state.store.restore_trashed_item(&id, &Actor::Web) {
+        Ok(outcome) => {
+            let content = state.store.read_raw_file(&outcome.restored_rel_path).ok();
+            let sha = content.as_deref().map(|c| sha256_hex(c.as_bytes()));
+            let slug = outcome.note.as_ref().map(|n| n.slug.clone());
+
+            state.broadcast_delta(
+                outcome.sync_seq,
+                "upsert",
+                &outcome.restored_rel_path,
+                None,
+                sha,
+                content,
+                &Actor::Web.as_tag(),
+                None,
+            );
+            state.emit_note_changed(
+                &outcome.restored_rel_path,
+                None,
+                slug.as_deref(),
+                outcome.sync_seq,
+                &Actor::Web.as_tag(),
+            );
+            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                reason: format!("restore:{}", outcome.restored_rel_path),
+            });
+            let _ = state.git_tx.send((
+                Actor::Web,
+                format!("restore {}", outcome.restored_rel_path),
+            ));
+            let _ = state
+                .tree_tx
+                .send(format!("restore:{}", outcome.restored_rel_path));
+
+            let note_json = outcome.note.as_ref().map(note_summary_json);
+            Json(serde_json::json!({
+                "ok": true,
+                "id": outcome.id,
+                "restored_rel_path": outcome.restored_rel_path,
+                "sync_seq": outcome.sync_seq,
+                "note": note_json,
+            }))
+            .into_response()
+        }
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn studio_delete_trash_item(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    match state.store.purge_trashed_item(&id) {
+        Ok(item) => {
+            let _ = state.git_tx.send((
+                Actor::Web,
+                format!("purge trash {}", item.original_rel_path),
+            ));
+            Json(serde_json::json!({
+                "ok": true,
+                "id": item.id,
+                "purged_rel_path": item.original_rel_path,
+            }))
+            .into_response()
+        }
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn studio_post_trash_empty(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    match state.store.empty_trash() {
+        Ok((purged_count, freed_bytes)) => {
+            if purged_count > 0 {
+                let _ = state.git_tx.send((
+                    Actor::Web,
+                    format!("empty trash ({purged_count} item(s))"),
+                ));
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "purged_count": purged_count,
+                "freed_bytes": freed_bytes,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": err.to_string()})),
         )
             .into_response(),

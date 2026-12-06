@@ -334,3 +334,82 @@ export const IconDevices = ({ size = 14, className }: IconProps) => (
     <path d="M18 16.5h1" />
   </svg>
 );
+
+export const IconColumns = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16M15 4v16" />
+  </svg>
+);
+
+export const IconPanelChild = ({ size = 15, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M8.5 4v16M14 4v16" />
+  </svg>
+);
+
+export const IconClock = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3.5 2" />
+  </svg>
+);
+
+export const IconClean = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M12 3 5 6v5.5c0 4.5 3 8.1 7 9.5 4-1.4 7-5 7-9.5V6l-7-3Z" />
+    <path d="M9 12.2 11 14l4.2-4.2" />
+  </svg>
+);
+
+export const IconFolderMove = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.17a1.5 1.5 0 0 1 1.06.44l1.33 1.33a1.5 1.5 0 0 0 1.06.44H19.5A1.5 1.5 0 0 1 21 8.71V17.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+    <path d="M9 13h6M12.5 10.5 15 13l-2.5 2.5" />
+  </svg>
+);
+
+export const IconRename = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M4 20h16" />
+    <path d="m14.5 4.5 3 3L8 17H5v-3L14.5 4.5Z" />
+  </svg>
+);
+
+export const IconListChecks = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="m3.5 7 1.5 1.5 3-3" />
+    <path d="M11 7h9.5" />
+    <path d="m3.5 13 1.5 1.5 3-3" />
+    <path d="M11 13h9.5" />
+    <path d="M11 19h9.5" />
+    <circle cx="5.5" cy="19" r="1.2" />
+  </svg>
+);
+
+export const IconArrowLeft = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M19 12H5M11 6l-6 6 6 6" />
+  </svg>
+);
+
+export const IconArrowRight = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M5 12h14M13 6l6 6-6 6" />
+  </svg>
+);
+
+export const IconSort = ({ size = 13, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M4 6h16M4 12h11M4 18h6" />
+  </svg>
+);
+
+export const IconExternal = ({ size = 13, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M14 4h6v6" />
+    <path d="M10 14 20 4" />
+    <path d="M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5" />
+  </svg>
+);

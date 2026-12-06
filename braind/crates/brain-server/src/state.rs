@@ -288,6 +288,52 @@ impl AppState {
         let _ = self.events_tx.send(env);
     }
 
+    pub fn emit_note_changed(
+        &self,
+        rel_path: &str,
+        old_rel_path: Option<&str>,
+        slug: Option<&str>,
+        sync_seq: i64,
+        actor: &str,
+    ) {
+        let env = SseEventEnvelope {
+            id: uuid::Uuid::now_v7().to_string(),
+            event_type: "note_changed".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            public_safe: false,
+            payload: serde_json::json!({
+                "rel_path": rel_path,
+                "old_rel_path": old_rel_path,
+                "slug": slug,
+                "sync_seq": sync_seq,
+                "actor": actor,
+            }),
+        };
+        let _ = self.events_tx.send(env);
+    }
+
+    pub fn emit_note_deleted(
+        &self,
+        rel_path: &str,
+        sync_seq: i64,
+        actor: &str,
+        trashed_id: Option<&str>,
+    ) {
+        let env = SseEventEnvelope {
+            id: uuid::Uuid::now_v7().to_string(),
+            event_type: "note_deleted".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            public_safe: false,
+            payload: serde_json::json!({
+                "rel_path": rel_path,
+                "sync_seq": sync_seq,
+                "actor": actor,
+                "trashed_id": trashed_id,
+            }),
+        };
+        let _ = self.events_tx.send(env);
+    }
+
     /// Resolve a note by UUIDv7 `id`, URL `slug`, OR vault `rel_path` strictly under `access`.
     pub fn resolve_note_flexible(
         &self,
@@ -463,6 +509,7 @@ impl AppState {
             &actor.as_tag(),
             origin_device,
         );
+        self.emit_note_deleted(rel_path, sync_seq, &actor.as_tag(), None);
         self.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
             reason: format!("delete:{rel_path}"),
         });
@@ -494,6 +541,7 @@ impl AppState {
             &actor.as_tag(),
             origin_device,
         );
+        self.emit_note_changed(new_path, Some(old_path), None, sync_seq, &actor.as_tag());
         self.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
             reason: format!("rename:{old_path}->{new_path}"),
         });

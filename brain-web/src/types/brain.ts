@@ -79,6 +79,8 @@ export interface NoteSummary {
   author_id: string;
   content_sha256: string;
   word_count: number;
+  backlink_count?: number;
+  size_bytes?: number;
   tags: string[];
   updated_at: string;
   created_at: string;
@@ -119,6 +121,10 @@ export interface TreeNoteItem {
   slug: string;
   title: string;
   rel_path?: string;
+  excerpt?: string;
+  word_count?: number;
+  backlink_count?: number;
+  size_bytes?: number;
   maturity: number | null;
   note_type?: string | null;
   security_zone: SecurityZone;
@@ -157,6 +163,11 @@ export interface FolderFileItem {
   rel_path: string;
   tree_path: string | null;
   security_zone: SecurityZone;
+  excerpt?: string;
+  word_count?: number;
+  backlink_count?: number;
+  size_bytes?: number;
+  updated_at?: string;
 }
 
 export interface FolderNode {
@@ -365,4 +376,150 @@ export interface SsrNotePayload {
   html: string;
   tree_path?: string;
   updated_at?: string;
+}
+
+export interface RenameNoteResponse {
+  ok?: boolean;
+  note?: NoteDetail;
+  old_rel_path: string;
+  new_rel_path: string;
+  slug: string;
+  rewritten_links_count: number;
+  sync_seq?: number;
+}
+
+export interface TrashedItem {
+  id: string;
+  original_rel_path: string;
+  trash_rel_path: string;
+  title: string;
+  reason: string;
+  size_bytes: number;
+  word_count: number;
+  content_sha256: string | null;
+  deleted_at: string;
+  expires_at: string;
+  days_remaining: number;
+}
+
+export interface TrashListResponse {
+  items: TrashedItem[];
+  total_count: number;
+  total_bytes: number;
+}
+
+export interface SoftDeleteResponse {
+  ok?: boolean;
+  deleted_rel_path: string;
+  sync_seq?: number;
+  trashed_item: TrashedItem;
+}
+
+export interface BulkTrashResponse {
+  ok?: boolean;
+  trashed_count: number;
+  trashed_items: TrashedItem[];
+  failed: Array<{ path: string; error: string }>;
+}
+
+export interface BulkMoveItem {
+  old_rel_path: string;
+  new_rel_path: string;
+  slug: string;
+  sync_seq?: number;
+}
+
+export interface BulkMoveResponse {
+  ok?: boolean;
+  moved_count: number;
+  moved: BulkMoveItem[];
+  failed: Array<{ path: string; error: string }>;
+}
+
+export interface RestoreTrashedResponse {
+  ok?: boolean;
+  id: string;
+  restored_rel_path: string;
+  sync_seq?: number;
+  note: NoteSummary | null;
+}
+
+export interface PurgeTrashedResponse {
+  ok?: boolean;
+  id: string;
+  purged_rel_path: string;
+}
+
+export interface EmptyTrashResponse {
+  ok?: boolean;
+  purged_count: number;
+  freed_bytes: number;
+}
+
+export type HygieneCategory =
+  | 'sync_conflicts'
+  | 'empty_untitled'
+  | 'duplicates'
+  | 'stale_orphans';
+
+export interface HygieneCandidate {
+  path: string;
+  title: string;
+  category: HygieneCategory;
+  reason: string;
+  size_bytes: number;
+  word_count: number;
+  backlink_count: number;
+  outlink_count: number;
+  updated_at: string;
+  default_checked: boolean;
+  has_backlinks_warning: boolean;
+  group_id?: string;
+  duplicate_kind?: 'exact_hash' | 'same_title';
+  recommended_keep?: boolean;
+  days_stale?: number;
+  jev_trash_prob?: number;
+  jev_keep_value?: number;
+  jev_is_mock?: boolean;
+}
+
+export interface HygieneDuplicateGroup {
+  group_id: string;
+  duplicate_kind: 'exact_hash' | 'same_title';
+  label: string;
+  keep_path: string;
+  items: HygieneCandidate[];
+}
+
+export interface HygieneScanSummary {
+  total_candidates: number;
+  default_checked_count: number;
+  reclaimable_bytes: number;
+  sync_conflicts_count: number;
+  empty_untitled_count: number;
+  duplicates_groups_count: number;
+  duplicates_redundant_count: number;
+  stale_orphans_count: number;
+}
+
+export interface HygieneScanReport {
+  scanned_at: string;
+  scanned_files: number;
+  include_jev: boolean;
+  summary: HygieneScanSummary;
+  sync_conflicts: HygieneCandidate[];
+  empty_untitled: HygieneCandidate[];
+  duplicates: HygieneDuplicateGroup[];
+  stale_orphans: HygieneCandidate[];
+}
+
+export interface HygienePreviewResponse {
+  path: string;
+  title: string;
+  size_bytes: number;
+  word_count: number;
+  backlink_count: number;
+  updated_at: string;
+  content: string;
+  truncated: boolean;
 }
