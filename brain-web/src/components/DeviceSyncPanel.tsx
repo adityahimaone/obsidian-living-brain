@@ -274,10 +274,43 @@ function DeviceRowCard({
 /**
  * Full expandable Device Sync Status & Progress panel for the Owner Dashboard.
  */
+function isActiveSyncDevice(d: DeviceSyncStatus): boolean {
+  return (
+    d.role === 'hub' ||
+    d.is_ws_connected ||
+    d.state === 'synced' ||
+    d.state === 'syncing' ||
+    d.state === 'behind' ||
+    d.state === 'conflict'
+  );
+}
+
+function shortDeviceTag(d: DeviceSyncStatus): string {
+  if (d.role === 'hub') return 'VPS';
+  switch (d.platform.toLowerCase()) {
+    case 'macos':
+    case 'mac':
+    case 'darwin':
+      return 'Mac';
+    case 'windows':
+    case 'win':
+      return 'Win';
+    case 'android':
+      return 'Android';
+    case 'ios':
+      return 'iOS';
+    default: {
+      const token = d.device_name.split(/[\s._-]+/)[0] || 'Node';
+      return token.slice(0, 8);
+    }
+  }
+}
+
 export function DeviceSyncPanel() {
   const { devices, devicesLoading, refreshDevices } = useBrain();
   const list = devices?.devices ?? [];
   const syncedCount = list.filter((d) => d.state === 'synced').length;
+  const onlineCount = list.filter((d) => d.is_ws_connected || d.is_tailscale_online).length;
   const { syncingAll, pendingIds, inlineNotice, clearInlineNotice, triggerSync } =
     useRemoteDeviceSync(list);
 
@@ -288,7 +321,7 @@ export function DeviceSyncPanel() {
           <IconDevices size={14} />
           <h2 className="panel-title">Device Sync Mesh</h2>
           <span className="pill tabular">
-            {syncedCount}/{list.length} synced
+            {syncedCount} synced · {onlineCount}/{list.length} online
           </span>
           {devices && (
             <span className="mono tabular" style={{ fontSize: 11, color: 'var(--ink-3)' }}>
@@ -392,12 +425,45 @@ export function DeviceSyncPanel() {
 export function SidebarDeviceWidget() {
   const { devices, devicesLoading } = useBrain();
   const list = devices?.devices ?? [];
+  const [showOtherPeers, setShowOtherPeers] = useState(false);
+
   const clientDevices = list.filter((d) => d.role !== 'hub');
+  const activeDevices = list.filter(isActiveSyncDevice);
+  const otherPeers = list.filter((d) => !isActiveSyncDevice(d));
   const onlineCount = list.filter((d) => d.is_ws_connected || d.is_tailscale_online).length;
-  const avgPct =
-    list.length > 0
-      ? Math.round(list.reduce((sum, d) => sum + d.progress_pct, 0) / list.length)
+
+  const activeAvgPct =
+    activeDevices.length > 0
+      ? Math.round(
+          activeDevices.reduce((sum, d) => sum + Math.max(0, Math.min(100, d.progress_pct)), 0) /
+            activeDevices.length,
+        )
       : 0;
+
+  let summaryText = devicesLoading ? '…' : '0';
+  if (list.length > 0) {
+    if (activeDevices.length > 0 && activeDevices.length <= 2) {
+      // Put active client devices before Hub so summary reads crisply: "Mac · VPS 100%"
+      const ordered = [...activeDevices].sort((a, b) => {
+        if (a.role === 'hub' && b.role !== 'hub') return 1;
+        if (b.role === 'hub' && a.role !== 'hub') return -1;
+        return a.device_name.localeCompare(b.device_name);
+      });
+      const tags = Array.from(new Set(ordered.map(shortDeviceTag)));
+      summaryText = `${tags.join(' · ')} ${activeAvgPct}%`;
+    } else if (activeDevices.length > 2) {
+      summaryText = `${activeDevices.length} active · ${activeAvgPct}%`;
+    } else {
+      summaryText = `${onlineCount}/${list.length} peers`;
+    }
+  }
+
+  const summaryTooltip =
+    activeDevices.length > 0
+      ? `${activeDevices.map((d) => `${d.device_name} (${Math.round(d.progress_pct)}%)`).join(', ')} · ${onlineCount}/${list.length} Tailnet peers online`
+      : `${onlineCount}/${list.length} Tailnet peers online`;
+
+  const visibleDevices = showOtherPeers ? list : activeDevices.length > 0 ? activeDevices : list;
   const { syncingAll, pendingIds, inlineNotice, triggerSync } = useRemoteDeviceSync(list);
 
   return (
@@ -408,12 +474,12 @@ export function SidebarDeviceWidget() {
             <IconDevices size={13} />
             <span>Device Sync</span>
           </span>
-          <span className="sidebar-device-summary mono tabular">
-            <span>
-              {list.length > 0 ? `${onlineCount}/${list.length} · ${avgPct}%` : devicesLoading ? '…' : '0'}
+          <UiTooltip label={summaryTooltip} side="top">
+            <span className="sidebar-device-summary mono tabular">
+              <span>{summaryText}</span>
+              <IconChevronDown size={12} className="collapsible-chevron" />
             </span>
-            <IconChevronDown size={12} className="collapsible-chevron" />
-          </span>
+          </UiTooltip>
         </UiCollapsibleTrigger>
 
         <UiCollapsiblePanel className="sidebar-device-panel">
@@ -424,7 +490,7 @@ export function SidebarDeviceWidget() {
           ) : (
             <>
               <div className="sidebar-device-list">
-                {list.map((device) => {
+                {visibleDevices.map((device) => {
                   const badge = stateBadgeMeta(device.state);
                   const pct = Math.max(0, Math.min(100, Math.round(device.progress_pct)));
                   const isClient = device.role !== 'hub';
@@ -464,6 +530,18 @@ export function SidebarDeviceWidget() {
                   );
                 })}
               </div>
+
+              {activeDevices.length > 0 && otherPeers.length > 0 && (
+                <button
+                  type="button"
+                  className="sidebar-device-peers-toggle mono tabular"
+                  onClick={() => setShowOtherPeers((v) => !v)}
+                >
+                  {showOtherPeers
+                    ? `Hide ${otherPeers.length} other Tailnet peer${otherPeers.length === 1 ? '' : 's'}`
+                    : `+ ${otherPeers.length} other Tailnet peer${otherPeers.length === 1 ? '' : 's'} (${onlineCount}/${list.length} online)`}
+                </button>
+              )}
 
               {clientDevices.length > 0 && (
                 <div className="sidebar-device-footer">

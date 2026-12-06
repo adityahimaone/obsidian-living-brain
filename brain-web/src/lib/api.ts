@@ -5,6 +5,9 @@ import type {
   ConflictFork,
   DeviceSyncStatus,
   DevicesResponse,
+  FolderFileItem,
+  FolderNode,
+  FoldersResponse,
   GraphResponse,
   JsonCanvasDocument,
   KnowledgeTreeNode,
@@ -15,6 +18,7 @@ import type {
   SearchHit,
   StagedProposal,
   StudioActivityResponse,
+  TreeNoteItem,
   TriageItem,
   TriggerDeviceSyncResponse,
 } from '@/types/brain';
@@ -156,6 +160,21 @@ function normalizeNoteDetail(raw: Record<string, unknown>): NoteDetail {
   };
 }
 
+function normalizeTreeNoteItem(n: Record<string, unknown>): TreeNoteItem {
+  return {
+    id: String(n.id ?? n.slug ?? ''),
+    slug: String(n.slug ?? ''),
+    title: String(n.title ?? n.slug ?? ''),
+    rel_path: n.rel_path != null ? String(n.rel_path) : undefined,
+    maturity: typeof n.maturity === 'number' ? n.maturity : null,
+    note_type: n.note_type ? String(n.note_type) : null,
+    security_zone: n.security_zone === 'public' || n.zone === 'public' ? 'public' : 'private',
+    author_type: n.author_type ? String(n.author_type) : undefined,
+    updated_at: n.updated_at ? String(n.updated_at) : undefined,
+    is_primary: n.is_primary !== false,
+  };
+}
+
 function normalizeTreeNode(raw: Record<string, unknown>): KnowledgeTreeNode {
   return {
     id: String(raw.id ?? raw.node_path ?? raw.path ?? ''),
@@ -167,17 +186,150 @@ function normalizeTreeNode(raw: Record<string, unknown>): KnowledgeTreeNode {
     direct_count: raw.direct_count != null ? Number(raw.direct_count) : undefined,
     avg_maturity: typeof raw.avg_maturity === 'number' ? raw.avg_maturity : null,
     children: asArray<Record<string, unknown>>(raw.children).map(normalizeTreeNode),
-    notes: asArray<Record<string, unknown>>(raw.notes).map((n) => ({
-      id: String(n.id ?? n.slug ?? ''),
-      slug: String(n.slug ?? ''),
-      title: String(n.title ?? n.slug ?? ''),
-      maturity: typeof n.maturity === 'number' ? n.maturity : null,
-      note_type: n.note_type ? String(n.note_type) : null,
-      security_zone: n.security_zone === 'public' || n.zone === 'public' ? 'public' : 'private',
-      author_type: n.author_type ? String(n.author_type) : undefined,
-      updated_at: n.updated_at ? String(n.updated_at) : undefined,
-      is_primary: n.is_primary !== false,
-    })),
+    notes: asArray<Record<string, unknown>>(raw.notes ?? raw.top_notes).map(normalizeTreeNoteItem),
+  };
+}
+
+function normalizeFolderFile(raw: Record<string, unknown>): FolderFileItem {
+  const relPath = String(raw.rel_path ?? raw.path ?? '');
+  const kindRaw = String(raw.kind ?? raw.file_type ?? raw.type ?? '').toLowerCase();
+  const isCanvas = kindRaw === 'canvas' || relPath.toLowerCase().endsWith('.canvas');
+  const fileName = String(raw.name ?? (relPath.split('/').pop() || raw.title || raw.slug || 'Untitled'));
+  return {
+    kind: isCanvas ? 'canvas' : 'note',
+    id: raw.id != null ? String(raw.id) : null,
+    slug: String(raw.slug ?? slugify(String(raw.title ?? fileName))),
+    title: String(raw.title ?? fileName.replace(/\.(md|canvas)$/i, '')),
+    name: fileName,
+    rel_path: relPath,
+    tree_path: raw.tree_path != null ? String(raw.tree_path) : null,
+    security_zone: raw.security_zone === 'public' || raw.zone === 'public' ? 'public' : 'private',
+  };
+}
+
+function normalizeFolderNode(raw: Record<string, unknown>): FolderNode {
+  const folders = asArray<Record<string, unknown>>(raw.folders ?? raw.children ?? raw.subfolders).map(
+    normalizeFolderNode,
+  );
+  const files = asArray<Record<string, unknown>>(raw.files ?? raw.notes ?? raw.items).map(
+    normalizeFolderFile,
+  );
+  const computedFileCount =
+    files.length + folders.reduce((sum, child) => sum + child.file_count, 0);
+  const computedNoteCount =
+    files.filter((f) => f.kind === 'note').length +
+    folders.reduce((sum, child) => sum + child.note_count, 0);
+  return {
+    name: String(raw.name ?? raw.label ?? raw.path ?? ''),
+    path: String(raw.path ?? raw.rel_path ?? raw.name ?? ''),
+    note_count: typeof raw.note_count === 'number' ? raw.note_count : computedNoteCount,
+    file_count:
+      typeof raw.file_count === 'number'
+        ? raw.file_count
+        : typeof raw.count === 'number'
+          ? raw.count
+          : computedFileCount,
+    folders,
+    files,
+  };
+}
+
+function buildFoldersClientSide(
+  notes: NoteSummary[],
+  canvases: CanvasSummary[],
+): FoldersResponse {
+  interface MutableDir {
+    name: string;
+    path: string;
+    subfolders: Map<string, MutableDir>;
+    files: FolderFileItem[];
+  }
+
+  const root: MutableDir = { name: '', path: '', subfolders: new Map(), files: [] };
+
+  const insertFile = (file: FolderFileItem) => {
+    const cleanPath = file.rel_path.replace(/^\/+|\/+$/g, '');
+    const parts = cleanPath ? cleanPath.split('/').filter(Boolean) : [];
+    if (parts.length <= 1) {
+      root.files.push(file);
+      return;
+    }
+    let cursor = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      let next = cursor.subfolders.get(seg);
+      if (!next) {
+        next = {
+          name: seg,
+          path: cursor.path ? `${cursor.path}/${seg}` : seg,
+          subfolders: new Map(),
+          files: [],
+        };
+        cursor.subfolders.set(seg, next);
+      }
+      cursor = next;
+    }
+    cursor.files.push(file);
+  };
+
+  for (const n of notes) {
+    const fileName = n.rel_path.split('/').pop() || `${n.slug}.md`;
+    insertFile({
+      kind: 'note',
+      id: n.id,
+      slug: n.slug,
+      title: n.title,
+      name: fileName,
+      rel_path: n.rel_path,
+      tree_path: n.tree_path,
+      security_zone: n.security_zone,
+    });
+  }
+
+  for (const c of canvases) {
+    const relPath = c.rel_path || `60-Canvases/${c.slug}.canvas`;
+    const fileName = relPath.split('/').pop() || `${c.slug}.canvas`;
+    insertFile({
+      kind: 'canvas',
+      id: null,
+      slug: c.slug,
+      title: c.title,
+      name: fileName,
+      rel_path: relPath,
+      tree_path: null,
+      security_zone: c.security_zone ?? 'private',
+    });
+  }
+
+  const cmp = (a: string, b: string) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+
+  const finalize = (dir: MutableDir): FolderNode => {
+    const folders = Array.from(dir.subfolders.values())
+      .map(finalize)
+      .sort((a, b) => cmp(a.name, b.name));
+    const files = [...dir.files].sort((a, b) => cmp(a.name, b.name));
+    const note_count =
+      files.filter((f) => f.kind === 'note').length +
+      folders.reduce((sum, child) => sum + child.note_count, 0);
+    const file_count = files.length + folders.reduce((sum, child) => sum + child.file_count, 0);
+    return {
+      name: dir.name,
+      path: dir.path,
+      note_count,
+      file_count,
+      folders,
+      files,
+    };
+  };
+
+  const finalized = finalize(root);
+  return {
+    total_notes: notes.length,
+    total_canvases: canvases.length,
+    total_files: notes.length + canvases.length,
+    folders: finalized.folders,
+    root_files: finalized.files,
   };
 }
 
@@ -785,6 +937,9 @@ export const brainApi = {
     }
     const raw = await fetchJson<Record<string, unknown>>('/api/tree');
     const roots = asArray<Record<string, unknown>>(raw.roots ?? raw.children ?? raw).map(normalizeTreeNode);
+    const unclassified_notes = asArray<Record<string, unknown>>(
+      raw.unclassified_notes ?? raw.unclassified,
+    ).map(normalizeTreeNoteItem);
     const total =
       typeof raw.total_notes === 'number'
         ? raw.total_notes
@@ -792,8 +947,54 @@ export const brainApi = {
     return {
       version: typeof raw.version === 'number' ? raw.version : 1,
       total_notes: total,
+      unclassified_count:
+        typeof raw.unclassified_count === 'number'
+          ? raw.unclassified_count
+          : unclassified_notes.length,
+      unclassified_notes,
       roots,
     };
+  },
+
+  async getFolders(): Promise<FoldersResponse> {
+    if (IS_DEMO_MODE) {
+      const m = await import('./demoData');
+      const notes = m.demoNoteSummaries(demoOwnerFlag);
+      const canvases = m.DEMO_CANVASES.filter((c) => demoOwnerFlag || c.security_zone === 'public');
+      return buildFoldersClientSide(notes, canvases);
+    }
+    try {
+      const raw = await fetchJson<Record<string, unknown>>('/api/folders');
+      const folders = asArray<Record<string, unknown>>(raw.folders).map(normalizeFolderNode);
+      const root_files = asArray<Record<string, unknown>>(raw.root_files).map(normalizeFolderFile);
+      const computedNotes =
+        root_files.filter((f) => f.kind === 'note').length +
+        folders.reduce((sum, f) => sum + f.note_count, 0);
+      const computedFiles =
+        root_files.length + folders.reduce((sum, f) => sum + f.file_count, 0);
+      const total_notes = typeof raw.total_notes === 'number' ? raw.total_notes : computedNotes;
+      const total_files = typeof raw.total_files === 'number' ? raw.total_files : computedFiles;
+      const total_canvases =
+        typeof raw.total_canvases === 'number'
+          ? raw.total_canvases
+          : Math.max(0, total_files - total_notes);
+      return {
+        total_notes,
+        total_canvases,
+        total_files,
+        folders,
+        root_files,
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        throw err;
+      }
+      const [notes, canvases] = await Promise.all([
+        this.listNotes({ limit: 5000 }).catch(() => []),
+        this.listCanvases().catch(() => []),
+      ]);
+      return buildFoldersClientSide(notes, canvases);
+    }
   },
 
   async getGraph(): Promise<GraphResponse> {

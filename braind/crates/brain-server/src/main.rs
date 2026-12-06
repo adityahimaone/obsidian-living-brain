@@ -147,7 +147,7 @@ async fn cmd_init(config_path: Option<PathBuf>) -> Result<()> {
     git.ensure_repo().await?;
 
     let db = Arc::new(BrainDb::open(&cfg.db_path)?);
-    let store = SyncStore::new(cfg.vault_dir.clone(), db);
+    let store = SyncStore::new(cfg.vault_dir.clone(), db).with_taxonomy_path(tax_path.clone());
     let stats = store.reindex_vault()?;
     let taxonomy = TaxonomyManifest::load_or_default(&tax_path);
     let canvases = project_canvases_to_vault(&store, &taxonomy)?;
@@ -166,9 +166,10 @@ async fn cmd_init(config_path: Option<PathBuf>) -> Result<()> {
 async fn cmd_reindex(config_path: Option<PathBuf>) -> Result<()> {
     let cfg = BrainConfig::load(config_path.as_deref())?;
     let db = Arc::new(BrainDb::open(&cfg.db_path)?);
-    let store = SyncStore::new(cfg.vault_dir.clone(), db);
+    let tax_path = cfg.effective_taxonomy_path();
+    let store = SyncStore::new(cfg.vault_dir.clone(), db).with_taxonomy_path(tax_path.clone());
     let stats = store.reindex_vault()?;
-    let taxonomy = TaxonomyManifest::load_or_default(&cfg.effective_taxonomy_path());
+    let taxonomy = TaxonomyManifest::load_or_default(&tax_path);
     let canvases = project_canvases_to_vault(&store, &taxonomy)?;
 
     tracing::info!(

@@ -130,8 +130,9 @@ impl AppState {
         jev_tx: mpsc::UnboundedSender<String>,
         tree_tx: mpsc::UnboundedSender<String>,
     ) -> BrainResult<Arc<Self>> {
-        let store = SyncStore::new(config.vault_dir.clone(), Arc::clone(&db));
         let taxonomy_path = config.effective_taxonomy_path();
+        let store = SyncStore::new(config.vault_dir.clone(), Arc::clone(&db))
+            .with_taxonomy_path(taxonomy_path.clone());
         let taxonomy = TaxonomyManifest::load_or_default(&taxonomy_path);
         let jev = JevClient::new(
             config.jev_api_key.clone(),

@@ -1,12 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
-use crate::db::{AccessScope, BrainDb, FacetNoteRow};
+use crate::db::{AccessScope, BrainDb, FacetNoteRow, NoteSummary};
 use crate::domain::Actor;
+use crate::domain::frontmatter::derive_slug;
 use crate::domain::taxonomy::{TaxonomyManifest, TaxonomyNode};
+use crate::domain::zone::{SecurityZone, ZoneGatekeeper};
 use crate::error::BrainResult;
 use crate::sync_store::{SyncStore, WriteRequest};
+
+fn default_private_zone() -> SecurityZone {
+    SecurityZone::Private
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeNoteBrief {
@@ -16,6 +24,8 @@ pub struct TreeNoteBrief {
     pub rel_path: String,
     pub maturity: Option<f64>,
     pub note_type: Option<String>,
+    #[serde(default = "default_private_zone")]
+    pub security_zone: SecurityZone,
     pub is_primary: bool,
 }
 
@@ -38,11 +48,15 @@ pub struct TreeResponse {
     pub roots: Vec<TreeNodeView>,
     pub total_notes: usize,
     pub unclassified_count: usize,
+    #[serde(default)]
+    pub unclassified_notes: Vec<TreeNoteBrief>,
     pub taxonomy_version: u32,
 }
 
 /// Build a zone-filtered Multi-Axis Living Knowledge Tree.
 /// Guarantees zero private-note count leakage into public parent nodes!
+/// Includes ALL notes per branch (no truncation) and surfaces any unclassified notes
+/// under a visible `"Vault / Other"` (`id: "unclassified"`) root so 0 notes are ever hidden.
 pub fn build_tree(
     db: &BrainDb,
     taxonomy: &TaxonomyManifest,
@@ -50,16 +64,19 @@ pub fn build_tree(
     root_path: Option<&str>,
     depth: Option<usize>,
 ) -> BrainResult<TreeResponse> {
-    let (facets, total_notes, unclassified_count) = db.load_facet_placements(access)?;
+    let (facets, accessible_notes) = db.load_facet_placements(access)?;
+    let total_notes = accessible_notes.len();
 
     let mut by_path: HashMap<String, Vec<FacetNoteRow>> = HashMap::new();
     for row in facets {
         by_path.entry(row.tree_path.clone()).or_default().push(row);
     }
 
+    let mut placed_note_ids: HashSet<String> = HashSet::new();
     let mut roots: Vec<TreeNodeView> = Vec::new();
     for root in &taxonomy.roots {
-        let (view, _, _) = build_subtree(root, "#64748b", None, &by_path, 0, depth);
+        let (view, subtree_ids, _) = build_subtree(root, "#64748b", None, &by_path, 0, depth);
+        placed_note_ids.extend(subtree_ids);
         if let Some(filter) = root_path {
             if let Some(found) = find_view_node(&view, filter) {
                 roots.push(found);
@@ -69,10 +86,57 @@ pub fn build_tree(
         }
     }
 
+    let mut unclassified_notes: Vec<TreeNoteBrief> = accessible_notes
+        .into_iter()
+        .filter(|n| !placed_note_ids.contains(&n.note_id))
+        .map(|n| TreeNoteBrief {
+            id: n.note_id,
+            slug: n.slug,
+            title: n.title,
+            rel_path: n.rel_path,
+            maturity: n.maturity,
+            note_type: n.note_type,
+            security_zone: n.security_zone,
+            is_primary: true,
+        })
+        .collect();
+
+    unclassified_notes.sort_by(|a, b| {
+        b.maturity
+            .unwrap_or(0.0)
+            .total_cmp(&a.maturity.unwrap_or(0.0))
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    let unclassified_count = unclassified_notes.len();
+    if unclassified_count > 0 && matches!(root_path, None | Some("unclassified")) {
+        let mats: Vec<f64> = unclassified_notes.iter().filter_map(|n| n.maturity).collect();
+        let avg_maturity = if mats.is_empty() {
+            None
+        } else {
+            let sum: f64 = mats.iter().sum();
+            Some((sum / mats.len() as f64 * 100.0).round() / 100.0)
+        };
+        roots.push(TreeNodeView {
+            id: "unclassified".to_string(),
+            label: "Vault / Other".to_string(),
+            color: "#94a3b8".to_string(),
+            disk_dir: None,
+            description: Some("Vault notes outside mapped taxonomy branches.".to_string()),
+            note_count: unclassified_count,
+            direct_count: unclassified_count,
+            avg_maturity,
+            top_notes: unclassified_notes.clone(),
+            children: Vec::new(),
+        });
+    }
+
     Ok(TreeResponse {
         roots,
         total_notes,
         unclassified_count,
+        unclassified_notes,
         taxonomy_version: taxonomy.version,
     })
 }
@@ -117,6 +181,7 @@ fn build_subtree(
                 rel_path: r.rel_path,
                 maturity: r.maturity,
                 note_type: r.note_type,
+                security_zone: r.security_zone,
                 is_primary: r.is_primary,
             });
         }
@@ -149,8 +214,6 @@ fn build_subtree(
         let sum: f64 = maturities.iter().sum();
         Some((sum / maturities.len() as f64 * 100.0).round() / 100.0)
     };
-
-    direct_notes.truncate(8);
 
     let view = TreeNodeView {
         id: node.id.clone(),
@@ -450,6 +513,9 @@ pub fn project_canvases_to_vault(
     }
 
     for root in &tree.roots {
+        if root.id == "unclassified" {
+            continue;
+        }
         let canvas_name = domain_canvas_filename(&root.id);
         let rel_path = format!("60-Canvases/{canvas_name}");
         let doc = generate_domain_canvas(root);
@@ -500,4 +566,219 @@ fn canvas_id(prefix: &str, key: &str) -> String {
         })
         .collect();
     format!("{prefix}-{clean}")
+}
+
+// --- Obsidian-Style Nested Vault Folder Hierarchy (`GET /api/folders`) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderFileItem {
+    pub kind: String,
+    pub id: Option<String>,
+    pub slug: String,
+    pub title: String,
+    pub name: String,
+    pub rel_path: String,
+    pub tree_path: Option<String>,
+    pub security_zone: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderNode {
+    pub name: String,
+    pub path: String,
+    pub note_count: usize,
+    pub file_count: usize,
+    pub folders: Vec<FolderNode>,
+    pub files: Vec<FolderFileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldersResponse {
+    pub total_notes: usize,
+    pub total_canvases: usize,
+    pub total_files: usize,
+    pub folders: Vec<FolderNode>,
+    pub root_files: Vec<FolderFileItem>,
+}
+
+#[derive(Default)]
+struct FolderBuilder {
+    name: String,
+    path: String,
+    subfolders: HashMap<String, FolderBuilder>,
+    files: Vec<FolderFileItem>,
+}
+
+impl FolderBuilder {
+    fn insert(&mut self, dir_parts: &[&str], item: FolderFileItem) {
+        if let Some((&head, tail)) = dir_parts.split_first() {
+            let next_path = if self.path.is_empty() {
+                head.to_string()
+            } else {
+                format!("{}/{head}", self.path)
+            };
+            let child = self
+                .subfolders
+                .entry(head.to_string())
+                .or_insert_with(|| FolderBuilder {
+                    name: head.to_string(),
+                    path: next_path,
+                    subfolders: HashMap::new(),
+                    files: Vec::new(),
+                });
+            child.insert(tail, item);
+        } else {
+            self.files.push(item);
+        }
+    }
+
+    fn into_node(mut self) -> FolderNode {
+        let mut folders: Vec<FolderNode> = self
+            .subfolders
+            .into_values()
+            .map(FolderBuilder::into_node)
+            .collect();
+        folders.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        self.files.sort_by(|a, b| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let direct_notes = self.files.iter().filter(|f| f.kind == "note").count();
+        let note_count = direct_notes + folders.iter().map(|f| f.note_count).sum::<usize>();
+        let file_count = self.files.len() + folders.iter().map(|f| f.file_count).sum::<usize>();
+
+        FolderNode {
+            name: self.name,
+            path: self.path,
+            note_count,
+            file_count,
+            folders,
+            files: self.files,
+        }
+    }
+}
+
+/// Discover all accessible `.canvas` files inside `vault_dir`, excluding ignored system & vault-only paths.
+pub fn collect_vault_canvases(vault_dir: &Path, access: &AccessScope) -> Vec<FolderFileItem> {
+    let mut out = Vec::new();
+    if !vault_dir.exists() {
+        return out;
+    }
+
+    for entry in WalkDir::new(vault_dir).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("canvas") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(vault_dir) else {
+            continue;
+        };
+        let rel_path = rel.to_string_lossy().replace('\\', "/");
+        if ZoneGatekeeper::is_ignored_system_path(&rel_path)
+            || ZoneGatekeeper::is_vault_only_path(&rel_path)
+        {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let slug = derive_slug(&rel_path);
+        let zone = if slug == "knowledge-tree" {
+            SecurityZone::Public
+        } else {
+            SecurityZone::Private
+        };
+        if !access.allows_path(&rel_path, zone) {
+            continue;
+        }
+        let title = name.strip_suffix(".canvas").unwrap_or(name).to_string();
+        out.push(FolderFileItem {
+            kind: "canvas".to_string(),
+            id: None,
+            slug,
+            title,
+            name: name.to_string(),
+            rel_path,
+            tree_path: None,
+            security_zone: zone.as_str().to_string(),
+        });
+    }
+
+    out
+}
+
+/// Build the complete Obsidian-style nested folder hierarchy across ALL indexed notes and `.canvas` files.
+pub fn build_folder_tree(
+    db: &BrainDb,
+    vault_dir: &Path,
+    access: &AccessScope,
+) -> BrainResult<FoldersResponse> {
+    let notes = db.list_notes(access, None, usize::MAX, 0)?;
+    let canvases = collect_vault_canvases(vault_dir, access);
+    Ok(build_folder_tree_from_items(notes, canvases))
+}
+
+pub fn build_folder_tree_from_items(
+    notes: Vec<NoteSummary>,
+    canvases: Vec<FolderFileItem>,
+) -> FoldersResponse {
+    let total_notes = notes.len();
+    let total_canvases = canvases.len();
+
+    let mut root = FolderBuilder::default();
+
+    for n in notes {
+        let norm = n.rel_path.replace('\\', "/");
+        let trimmed = norm.trim_start_matches('/');
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let file_name = parts.last().copied().unwrap_or(trimmed).to_string();
+        let item = FolderFileItem {
+            kind: "note".to_string(),
+            id: Some(n.id),
+            slug: n.slug,
+            title: n.title,
+            name: file_name,
+            rel_path: trimmed.to_string(),
+            tree_path: n.tree_path,
+            security_zone: n.security_zone.as_str().to_string(),
+        };
+        if parts.len() <= 1 {
+            root.files.push(item);
+        } else {
+            root.insert(&parts[..parts.len() - 1], item);
+        }
+    }
+
+    for c in canvases {
+        let norm = c.rel_path.replace('\\', "/");
+        let trimmed = norm.trim_start_matches('/');
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            root.files.push(c);
+        } else {
+            root.insert(&parts[..parts.len() - 1], c);
+        }
+    }
+
+    let finalized = root.into_node();
+    FoldersResponse {
+        total_notes,
+        total_canvases,
+        total_files: total_notes + total_canvases,
+        folders: finalized.folders,
+        root_files: finalized.files,
+    }
 }

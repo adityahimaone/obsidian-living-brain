@@ -348,6 +348,18 @@ pub struct FacetNoteRow {
     pub security_zone: SecurityZone,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccessibleNoteRow {
+    pub note_id: String,
+    pub slug: String,
+    pub title: String,
+    pub rel_path: String,
+    pub tree_path: Option<String>,
+    pub maturity: Option<f64>,
+    pub note_type: Option<String>,
+    pub security_zone: SecurityZone,
+}
+
 pub struct BrainDb {
     conn: Mutex<Connection>,
 }
@@ -972,12 +984,114 @@ impl BrainDb {
             }
         }
 
-        let end = (offset + limit).min(notes.len());
+        let end = offset.saturating_add(limit).min(notes.len());
         if offset >= notes.len() {
             Ok(Vec::new())
         } else {
             Ok(notes[offset..end].to_vec())
         }
+    }
+
+    /// Batch-list note metadata records (with `tree_facets`, omitting `rendered_html` for speed)
+    /// without N+1 queries. Used by `GET /api/notes?limit=5000`.
+    pub fn list_note_records(
+        &self,
+        access: &AccessScope,
+        tree_path: Option<&str>,
+        zone_filter: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> BrainResult<Vec<NoteRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+
+        let (sql, pattern) = match (access, tree_path) {
+            (AccessScope::Public, Some(tp)) => (
+                "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                        n.sync_seq, n.word_count, n.frontmatter_json, NULL AS rendered_html,
+                        n.created_at, n.updated_at
+                 FROM notes n
+                 LEFT JOIN note_facets f ON f.note_id = n.id
+                 WHERE n.security_zone = 'public'
+                   AND (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
+                 ORDER BY n.updated_at DESC",
+                Some((tp.to_string(), format!("{tp}/%"))),
+            ),
+            (AccessScope::Public, None) => (
+                "SELECT id, rel_path, slug, title, security_zone, tree_path,
+                        note_type, maturity, author_type, author_id, content_sha256,
+                        sync_seq, word_count, frontmatter_json, NULL AS rendered_html,
+                        created_at, updated_at
+                 FROM notes
+                 WHERE security_zone = 'public'
+                 ORDER BY updated_at DESC",
+                None,
+            ),
+            (AccessScope::Owner | AccessScope::Agent { .. }, Some(tp)) => (
+                "SELECT DISTINCT n.id, n.rel_path, n.slug, n.title, n.security_zone, n.tree_path,
+                        n.note_type, n.maturity, n.author_type, n.author_id, n.content_sha256,
+                        n.sync_seq, n.word_count, n.frontmatter_json, NULL AS rendered_html,
+                        n.created_at, n.updated_at
+                 FROM notes n
+                 LEFT JOIN note_facets f ON f.note_id = n.id
+                 WHERE (n.tree_path = ?1 OR n.tree_path LIKE ?2 OR f.tree_path = ?1 OR f.tree_path LIKE ?2)
+                 ORDER BY n.updated_at DESC",
+                Some((tp.to_string(), format!("{tp}/%"))),
+            ),
+            (AccessScope::Owner | AccessScope::Agent { .. }, None) => (
+                "SELECT id, rel_path, slug, title, security_zone, tree_path,
+                        note_type, maturity, author_type, author_id, content_sha256,
+                        sync_seq, word_count, frontmatter_json, NULL AS rendered_html,
+                        created_at, updated_at
+                 FROM notes
+                 ORDER BY updated_at DESC",
+                None,
+            ),
+        };
+
+        let mut stmt = conn.prepare(sql)?;
+        let rows: Vec<NoteRecord> = if let Some((exact, like)) = pattern {
+            stmt.query_map(params![exact, like], row_to_note_record)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], row_to_note_record)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut filtered: Vec<NoteRecord> = rows
+            .into_iter()
+            .filter(|rec| access.allows_path(&rec.rel_path, rec.security_zone))
+            .filter(|rec| {
+                zone_filter
+                    .map(|zf| rec.security_zone.as_str() == zf)
+                    .unwrap_or(true)
+            })
+            .collect();
+
+        if offset >= filtered.len() {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(limit).min(filtered.len());
+        let mut page = filtered.drain(offset..end).collect::<Vec<_>>();
+
+        // Batch-load secondary tree_facets in one query
+        let mut fstmt = conn.prepare(
+            "SELECT note_id, tree_path FROM note_facets WHERE is_primary = 0 ORDER BY tree_path ASC",
+        )?;
+        let mut facets_map: HashMap<String, Vec<String>> = HashMap::new();
+        for row in fstmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            facets_map.entry(row.0).or_default().push(row.1);
+        }
+        for rec in &mut page {
+            if let Some(facets) = facets_map.remove(&rec.id) {
+                rec.tree_facets = facets;
+            }
+        }
+
+        Ok(page)
     }
 
     pub fn get_backlinks(&self, note_id: &str, access: &AccessScope) -> BrainResult<Vec<NoteSummary>> {
@@ -1413,43 +1527,46 @@ impl BrainDb {
         build_tree(self, taxonomy, access, root_path, depth)
     }
 
-    /// Internal helper used by `tree::build_tree` to load zone-filtered facet placements directly from SQL.
+    /// Internal helper used by `tree::build_tree` to load zone-filtered facet placements
+    /// and all accessible notes directly from SQL.
     pub(crate) fn load_facet_placements(
         &self,
         access: &AccessScope,
-    ) -> BrainResult<(Vec<FacetNoteRow>, usize, usize)> {
+    ) -> BrainResult<(Vec<FacetNoteRow>, Vec<AccessibleNoteRow>)> {
         let conn = self.conn.lock().expect("db mutex poisoned");
 
-        // All accessible notes (for total & unclassified counts)
+        // All accessible notes (for total count + unclassified placement)
         let notes_sql = match access {
             AccessScope::Public => {
-                "SELECT id, rel_path, security_zone, tree_path FROM notes WHERE security_zone = 'public'"
+                "SELECT id, slug, title, rel_path, tree_path, maturity, note_type, security_zone
+                 FROM notes WHERE security_zone = 'public'"
             }
-            _ => "SELECT id, rel_path, security_zone, tree_path FROM notes",
+            _ => {
+                "SELECT id, slug, title, rel_path, tree_path, maturity, note_type, security_zone
+                 FROM notes"
+            }
         };
         let mut stmt = conn.prepare(notes_sql)?;
-        let note_rows = stmt
+        let raw_notes = stmt
             .query_map([], |r| {
-                let z_str: String = r.get(2)?;
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    z_str.parse().unwrap_or(SecurityZone::Private),
-                    r.get::<_, Option<String>>(3)?,
-                ))
+                let z_str: String = r.get(7)?;
+                Ok(AccessibleNoteRow {
+                    note_id: r.get(0)?,
+                    slug: r.get(1)?,
+                    title: r.get(2)?,
+                    rel_path: r.get(3)?,
+                    tree_path: r.get(4)?,
+                    maturity: r.get(5)?,
+                    note_type: r.get(6)?,
+                    security_zone: z_str.parse().unwrap_or(SecurityZone::Private),
+                })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut total_accessible = 0usize;
-        let mut unclassified = 0usize;
-        for (_, rel_path, zone, tp) in &note_rows {
-            if access.allows_path(rel_path, *zone) {
-                total_accessible += 1;
-                if tp.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    unclassified += 1;
-                }
-            }
-        }
+        let accessible_notes: Vec<AccessibleNoteRow> = raw_notes
+            .into_iter()
+            .filter(|n| access.allows_path(&n.rel_path, n.security_zone))
+            .collect();
 
         let facets_sql = match access {
             AccessScope::Public => {
@@ -1489,7 +1606,7 @@ impl BrainDb {
             .filter(|row| access.allows_path(&row.rel_path, row.security_zone))
             .collect();
 
-        Ok((filtered, total_accessible, unclassified))
+        Ok((filtered, accessible_notes))
     }
 
     // --- Sync Log ---

@@ -32,7 +32,7 @@ use brain_core::{
     jev::{JevDecision, apply_triage_decision},
     parser::ofm::{parse_ofm, scrub_html_for_public},
     sync_store::{apply_unified_diff, sha256_hex},
-    tree::TreeNodeView,
+    tree::{TreeNodeView, TreeNoteBrief, build_folder_tree, collect_vault_canvases},
 };
 
 use crate::auth::{SessionContext, auth_required_response, zero_leak_not_found};
@@ -187,32 +187,26 @@ pub fn build_note_detail_json(state: &AppState, rec: &NoteRecord, is_owner: bool
     obj
 }
 
-fn tree_node_to_web_json(node: &TreeNodeView, zone_lookup: &HashMap<String, String>) -> Value {
+fn tree_note_brief_to_web_json(n: &TreeNoteBrief) -> Value {
+    serde_json::json!({
+        "id": n.id,
+        "slug": n.slug,
+        "title": n.title,
+        "rel_path": n.rel_path,
+        "maturity": n.maturity,
+        "note_type": n.note_type,
+        "security_zone": n.security_zone.as_str(),
+        "is_primary": n.is_primary,
+    })
+}
+
+fn tree_node_to_web_json(node: &TreeNodeView) -> Value {
     let notes: Vec<Value> = node
         .top_notes
         .iter()
-        .map(|n| {
-            let zone = zone_lookup
-                .get(&n.id)
-                .cloned()
-                .unwrap_or_else(|| "public".to_string());
-            serde_json::json!({
-                "id": n.id,
-                "slug": n.slug,
-                "title": n.title,
-                "rel_path": n.rel_path,
-                "maturity": n.maturity,
-                "note_type": n.note_type,
-                "security_zone": zone,
-                "is_primary": n.is_primary,
-            })
-        })
+        .map(tree_note_brief_to_web_json)
         .collect();
-    let children: Vec<Value> = node
-        .children
-        .iter()
-        .map(|c| tree_node_to_web_json(c, zone_lookup))
-        .collect();
+    let children: Vec<Value> = node.children.iter().map(tree_node_to_web_json).collect();
     serde_json::json!({
         "id": node.id,
         "label": node.label,
@@ -405,13 +399,16 @@ pub async fn get_notes(
         return auth_required_response();
     }
     let scope = scope_for(&session);
-    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let limit = q.limit.unwrap_or(200).clamp(1, 5000);
     let offset = q.offset.unwrap_or(0);
 
-    let Ok(summaries) = state
-        .db
-        .list_notes(&scope, q.tree_path.as_deref(), limit, offset)
-    else {
+    let Ok(records) = state.db.list_note_records(
+        &scope,
+        q.tree_path.as_deref(),
+        q.zone.as_deref(),
+        limit,
+        offset,
+    ) else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": "failed to list notes"})),
@@ -419,17 +416,7 @@ pub async fn get_notes(
             .into_response();
     };
 
-    let mut out = Vec::with_capacity(summaries.len());
-    for s in summaries {
-        if let Some(ref z_filter) = q.zone
-            && s.security_zone.as_str() != z_filter.as_str()
-        {
-            continue;
-        }
-        if let Ok(Some(rec)) = state.db.get_note_by_id(&s.id, &scope) {
-            out.push(note_summary_json(&rec));
-        }
-    }
+    let out: Vec<Value> = records.iter().map(note_summary_json).collect();
 
     Json(serde_json::json!({ "notes": out })).into_response()
 }
@@ -716,18 +703,11 @@ pub async fn get_tree(
             .into_response();
     };
 
-    let zone_lookup: HashMap<String, String> = state
-        .db
-        .list_notes(&scope, None, 10000, 0)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| (n.id, n.security_zone.as_str().to_string()))
-        .collect();
-
-    let roots: Vec<Value> = tree
-        .roots
+    let roots: Vec<Value> = tree.roots.iter().map(tree_node_to_web_json).collect();
+    let unclassified_notes: Vec<Value> = tree
+        .unclassified_notes
         .iter()
-        .map(|r| tree_node_to_web_json(r, &zone_lookup))
+        .map(tree_note_brief_to_web_json)
         .collect();
 
     Json(serde_json::json!({
@@ -735,9 +715,28 @@ pub async fn get_tree(
         "taxonomy_version": tree.taxonomy_version,
         "total_notes": tree.total_notes,
         "unclassified_count": tree.unclassified_count,
+        "unclassified_notes": unclassified_notes,
         "roots": roots,
     }))
     .into_response()
+}
+
+pub async fn get_folders(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    let scope = scope_for(&session);
+    match build_folder_tree(&state.db, &state.config.vault_dir, &scope) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -916,6 +915,44 @@ pub async fn get_canvas_by_slug(
                     "slug": slug,
                     "title": title,
                     "rel_path": rel_path,
+                    "nodes": nodes,
+                    "edges": edges,
+                }))
+                .into_response();
+            }
+        }
+    }
+
+    // Fallback: locate any accessible `.canvas` file anywhere in the vault by slug
+    let scope = scope_for(&session);
+    for item in collect_vault_canvases(&state.config.vault_dir, &scope) {
+        if item.slug == slug {
+            let abs = state.config.vault_dir.join(&item.rel_path);
+            if let Ok(raw) = fs::read_to_string(&abs)
+                && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+            {
+                let mut nodes = doc
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for node in &mut nodes {
+                    if let Some(file_rel) = node.get("file").and_then(|v| v.as_str())
+                        && let Ok(Some(rec)) =
+                            state.db.get_note_by_path(file_rel, &AccessScope::Owner)
+                    {
+                        node["slug"] = Value::String(rec.slug);
+                    }
+                }
+                let edges = doc
+                    .get("edges")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                return Json(serde_json::json!({
+                    "slug": item.slug,
+                    "title": item.title,
+                    "rel_path": item.rel_path,
                     "nodes": nodes,
                     "edges": edges,
                 }))

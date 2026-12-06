@@ -5,6 +5,7 @@ import type {
   BrainSseEvent,
   DeviceSyncStatus,
   DevicesResponse,
+  FoldersResponse,
   KnowledgeTreeResponse,
 } from '@/types/brain';
 
@@ -38,6 +39,9 @@ interface BrainContextValue {
   tree: KnowledgeTreeResponse | null;
   treeLoading: boolean;
   refreshTree: () => Promise<void>;
+  folders: FoldersResponse | null;
+  foldersLoading: boolean;
+  refreshFolders: () => Promise<void>;
   devices: DevicesResponse | null;
   devicesLoading: boolean;
   refreshDevices: () => Promise<void>;
@@ -87,6 +91,8 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
   const [sseEvents, setSseEvents] = useState<BrainSseEvent[]>([]);
   const [tree, setTree] = useState<KnowledgeTreeResponse | null>(null);
   const [treeLoading, setTreeLoading] = useState(false);
+  const [folders, setFolders] = useState<FoldersResponse | null>(null);
+  const [foldersLoading, setFoldersLoading] = useState(false);
   const [devices, setDevices] = useState<DevicesResponse | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -147,6 +153,23 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
     }
   }, [auth.authenticated]);
 
+  const refreshFolders = useCallback(async () => {
+    if (!auth.authenticated) {
+      setFolders(null);
+      setFoldersLoading(false);
+      return;
+    }
+    setFoldersLoading(true);
+    try {
+      const data = await brainApi.getFolders();
+      setFolders(data);
+    } catch {
+      // Keep previous folders on transient network failure
+    } finally {
+      setFoldersLoading(false);
+    }
+  }, [auth.authenticated]);
+
   const refreshDevices = useCallback(async () => {
     if (!auth.authenticated) {
       setDevices(null);
@@ -185,14 +208,16 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!auth.authenticated) {
       setTree(null);
+      setFolders(null);
       setDevices(null);
       setCmdOpen(false);
       setSecurityModalOpen(false);
       return;
     }
     void refreshTree();
+    void refreshFolders();
     void refreshDevices();
-  }, [auth.authenticated, refreshTree, refreshDevices, dataVersion]);
+  }, [auth.authenticated, refreshTree, refreshFolders, refreshDevices, dataVersion]);
 
   // Periodic light refresh of devices while authenticated (30s fallback alongside live SSE)
   useEffect(() => {
@@ -304,6 +329,9 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       tree,
       treeLoading,
       refreshTree,
+      folders,
+      foldersLoading,
+      refreshFolders,
       devices,
       devicesLoading,
       refreshDevices,
@@ -329,6 +357,9 @@ export function BrainProvider({ children }: { children: React.ReactNode }) {
       tree,
       treeLoading,
       refreshTree,
+      folders,
+      foldersLoading,
+      refreshFolders,
       devices,
       devicesLoading,
       refreshDevices,

@@ -15,7 +15,9 @@ use brain_core::parser::ofm::{
     LinkTargetInfo, parse_ofm, rewrite_path_qualified_wikilinks, scrub_html_for_public,
 };
 use brain_core::sync_store::{SyncStore, WriteRequest, apply_unified_diff, sha256_hex};
-use brain_core::tree::{generate_master_canvas, project_canvases_to_vault};
+use brain_core::tree::{
+    build_folder_tree, generate_master_canvas, project_canvases_to_vault,
+};
 use tempfile::TempDir;
 
 #[test]
@@ -553,5 +555,217 @@ fn test_ops_configs_parse_cleanly() {
             Some("10-Projects/CPNS-2026/01-TWK")
         );
     }
+}
+
+#[test]
+fn test_smart_path_to_tree_inference_and_non_mutating_indexing() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ops_tax_path = manifest_dir.join("../../../ops/taxonomy.yaml");
+    let taxonomy = TaxonomyManifest::load_or_default(&ops_tax_path);
+
+    let cases = [
+        ("New-CPNS-2026/SKD/TWK/Pancasila-UUD-1945.md", Some("study/cpns-twk")),
+        ("New-CPNS-2026/SKD/TIU/Silogisme-Verbal.md", Some("study/cpns-tiu")),
+        ("CPNS-2026/TKP/Pelayanan-Publik.md", Some("study/cpns-tkp")),
+        ("Notes/Back-CPNS/Tryout-01.md", Some("study/cpns-practice")),
+        ("Notes/Skills/design-taste/SKILL.md", Some("skills/design")),
+        ("Notes/Skills/brand-typography-ui.md", Some("skills/design")),
+        ("Notes/Skills/docker-devops-debug.md", Some("skills/engineering")),
+        ("Notes/Skills/hermes-agent-workflow.md", Some("skills/ai-agents")),
+        ("Notes/Skills Hermes/prompt-playbook.md", Some("skills/ai-agents")),
+        ("30-Knowledge/Skills/gsap-motion.md", Some("skills/design")),
+        ("Notes/Stockpick Daily/2026-12-06.md", Some("markets/stockpick-daily")),
+        ("40-Agents/Stockpick-Daily/2026-12-06.md", Some("markets/stockpick-daily")),
+        ("Notes/Stockpick/BBCA-Thesis.md", Some("markets/research")),
+        ("Notes/Trading/Swing-Risk-Rules.md", Some("markets/strategies")),
+        ("20-Areas/Trading/Backtest.md", Some("markets/strategies")),
+        ("Notes/Hermes Agent/VPS-Runtime.md", Some("agents/hermes")),
+        ("40-Agents/Hermes/Session-Log.md", Some("agents/hermes")),
+        ("40-Agents/Memory/Resolved-Bugs.md", Some("agents/episodic")),
+        ("50-Daily/2026-12-06.md", Some("agents/digests")),
+        ("Notes/Dev/nginx-vps-hardening.md", Some("engineering/infra")),
+        ("30-Knowledge/Dev/react-vite-css-guide.md", Some("engineering/frontend")),
+        ("Notes/Dev/rust-sql-api.md", Some("engineering/backend")),
+        ("Notes/tailscale-vps-setup.md", Some("engineering/infra")),
+        ("Notes/Work/Q4-Sprint-Plan.md", Some("work-life/work")),
+        ("20-Areas/Work/Career.md", Some("work-life/work")),
+        ("Notes/Projects/Living-Brain.md", Some("work-life/projects")),
+        ("10-Projects/Launch-Checklist.md", Some("work-life/projects")),
+        ("Notes/Meeting/Weekly-Sync.md", Some("work-life/meetings")),
+        ("20-Areas/Meetings/1on1.md", Some("work-life/meetings")),
+        ("Notes/Tasks/Today.md", Some("work-life/tasks")),
+        ("20-Areas/Tasks/Backlog.md", Some("work-life/tasks")),
+        ("Notes/Personal/Journal.md", Some("work-life/personal")),
+        ("20-Areas/Personal/Reading.md", Some("work-life/personal")),
+        ("Templates/Daily-Template.md", Some("skills/productivity")),
+        ("Excalidraw/Architecture.md", Some("skills/productivity")),
+        ("Notes/Archive/Old-Random-Note.md", None),
+        ("00-Inbox/Untriaged-Capture.md", None),
+    ];
+
+    for (rel_path, expected) in cases {
+        assert_eq!(
+            taxonomy.infer_tree_path(rel_path).as_deref(),
+            expected,
+            "path inference mismatch for {rel_path}"
+        );
+    }
+
+    // Valid explicit frontmatter wins; invalid frontmatter falls back to inference
+    assert_eq!(
+        taxonomy
+            .resolve_effective_tree_path(Some("work-life/personal"), "New-CPNS-2026/SKD/TWK/x.md")
+            .as_deref(),
+        Some("work-life/personal")
+    );
+    assert_eq!(
+        taxonomy
+            .resolve_effective_tree_path(Some("nonexistent/branch"), "New-CPNS-2026/SKD/TWK/x.md")
+            .as_deref(),
+        Some("study/cpns-twk")
+    );
+
+    // End-to-end SyncStore indexing: infers tree_path WITHOUT mutating `.md` files on disk,
+    // keeps ALL notes per branch (no 8-note cap), and exposes unmatched notes under "Vault / Other".
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(BrainDb::open_in_memory().unwrap());
+    let store = SyncStore::new(dir.path().to_path_buf(), db.clone())
+        .with_taxonomy_path(ops_tax_path.clone());
+
+    let raw_twk = "# TWK Pancasila\n\nNo YAML frontmatter at all.\n";
+    fs::create_dir_all(dir.path().join("New-CPNS-2026/SKD/TWK")).unwrap();
+    fs::write(dir.path().join("New-CPNS-2026/SKD/TWK/pancasila.md"), raw_twk).unwrap();
+
+    // Seed 12 notes under Notes/Skills to verify tree returns ALL 12 (no truncation at 8!)
+    fs::create_dir_all(dir.path().join("Notes/Skills")).unwrap();
+    for i in 1..=12 {
+        fs::write(
+            dir.path().join(format!("Notes/Skills/agent-skill-{i:02}.md")),
+            format!("# Agent Skill {i:02}\n\nReusable agent workflow.\n"),
+        )
+        .unwrap();
+    }
+
+    fs::create_dir_all(dir.path().join("Notes/Stockpick Daily")).unwrap();
+    fs::write(
+        dir.path().join("Notes/Stockpick Daily/2026-12-06.md"),
+        "# Daily Picks\n\nIDX watchlist.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("Notes/Hermes Agent")).unwrap();
+    fs::write(
+        dir.path().join("Notes/Hermes Agent/runtime.md"),
+        "# Hermes Runtime\n\nVPS agent notes.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("Notes/Work")).unwrap();
+    fs::write(
+        dir.path().join("Notes/Work/roadmap.md"),
+        "# Q4 Roadmap\n\nMilestones.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("Notes/Archive")).unwrap();
+    fs::write(
+        dir.path().join("Notes/Archive/misc-old.md"),
+        "# Old Misc\n\nArchived note.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("60-Canvases")).unwrap();
+    fs::write(
+        dir.path().join("60-Canvases/Knowledge Tree.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+
+    let stats = store.reindex_vault().unwrap();
+    assert_eq!(stats.indexed_notes, 17);
+
+    // Crucial: on-disk `.md` file MUST NOT be mutated!
+    assert_eq!(
+        fs::read_to_string(dir.path().join("New-CPNS-2026/SKD/TWK/pancasila.md")).unwrap(),
+        raw_twk
+    );
+
+    // Verify SQLite inferred tree_paths
+    assert_eq!(
+        db.get_note_by_path("New-CPNS-2026/SKD/TWK/pancasila.md", &AccessScope::Owner)
+            .unwrap()
+            .unwrap()
+            .tree_path
+            .as_deref(),
+        Some("study/cpns-twk")
+    );
+    assert_eq!(
+        db.get_note_by_path("Notes/Stockpick Daily/2026-12-06.md", &AccessScope::Owner)
+            .unwrap()
+            .unwrap()
+            .tree_path
+            .as_deref(),
+        Some("markets/stockpick-daily")
+    );
+    assert_eq!(
+        db.get_note_by_path("Notes/Hermes Agent/runtime.md", &AccessScope::Owner)
+            .unwrap()
+            .unwrap()
+            .tree_path
+            .as_deref(),
+        Some("agents/hermes")
+    );
+    assert_eq!(
+        db.get_note_by_path("Notes/Work/roadmap.md", &AccessScope::Owner)
+            .unwrap()
+            .unwrap()
+            .tree_path
+            .as_deref(),
+        Some("work-life/work")
+    );
+
+    // Verify `build_tree`: all 12 skills notes returned (no 8-note cap) AND unmatched Archive note visible in Vault / Other!
+    let tree = db.get_tree(&taxonomy, &AccessScope::Owner, None, None).unwrap();
+    assert_eq!(tree.total_notes, 17);
+    assert_eq!(tree.unclassified_count, 1);
+    assert_eq!(tree.unclassified_notes.len(), 1);
+
+    let skills_root = tree.roots.iter().find(|r| r.id == "skills").unwrap();
+    let ai_agents = skills_root
+        .children
+        .iter()
+        .find(|c| c.id == "skills/ai-agents")
+        .unwrap();
+    assert_eq!(ai_agents.note_count, 12);
+    assert_eq!(ai_agents.top_notes.len(), 12);
+
+    let other_root = tree.roots.iter().find(|r| r.id == "unclassified").unwrap();
+    assert_eq!(other_root.label, "Vault / Other");
+    assert_eq!(other_root.note_count, 1);
+    assert_eq!(other_root.top_notes[0].rel_path, "Notes/Archive/misc-old.md");
+
+    // Verify `build_folder_tree` builds full nested Obsidian folder explorer + canvases!
+    let folders = build_folder_tree(&db, dir.path(), &AccessScope::Owner).unwrap();
+    assert_eq!(folders.total_notes, 17);
+    assert_eq!(folders.total_canvases, 1);
+    assert_eq!(folders.total_files, 18);
+
+    let cpns_dir = folders
+        .folders
+        .iter()
+        .find(|f| f.name == "New-CPNS-2026")
+        .expect("New-CPNS-2026 folder");
+    assert_eq!(cpns_dir.note_count, 1);
+    let skd_dir = cpns_dir.folders.iter().find(|f| f.name == "SKD").unwrap();
+    let twk_dir = skd_dir.folders.iter().find(|f| f.name == "TWK").unwrap();
+    assert_eq!(twk_dir.files.len(), 1);
+    assert_eq!(twk_dir.files[0].kind, "note");
+    assert_eq!(twk_dir.files[0].tree_path.as_deref(), Some("study/cpns-twk"));
+
+    let canvases_dir = folders
+        .folders
+        .iter()
+        .find(|f| f.name == "60-Canvases")
+        .expect("60-Canvases folder");
+    assert_eq!(canvases_dir.note_count, 0);
+    assert_eq!(canvases_dir.file_count, 1);
+    assert_eq!(canvases_dir.files[0].kind, "canvas");
+    assert_eq!(canvases_dir.files[0].slug, "knowledge-tree");
 }
 

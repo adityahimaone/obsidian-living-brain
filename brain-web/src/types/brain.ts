@@ -118,6 +118,7 @@ export interface TreeNoteItem {
   id: string;
   slug: string;
   title: string;
+  rel_path?: string;
   maturity: number | null;
   note_type?: string | null;
   security_zone: SecurityZone;
@@ -142,7 +143,37 @@ export interface KnowledgeTreeNode {
 export interface KnowledgeTreeResponse {
   version?: number;
   total_notes: number;
+  unclassified_count?: number;
+  unclassified_notes?: TreeNoteItem[];
   roots: KnowledgeTreeNode[];
+}
+
+export interface FolderFileItem {
+  kind: 'note' | 'canvas';
+  id: string | null;
+  slug: string;
+  title: string;
+  name: string;
+  rel_path: string;
+  tree_path: string | null;
+  security_zone: SecurityZone;
+}
+
+export interface FolderNode {
+  name: string;
+  path: string;
+  note_count: number;
+  file_count: number;
+  folders: FolderNode[];
+  files: FolderFileItem[];
+}
+
+export interface FoldersResponse {
+  total_notes: number;
+  total_canvases: number;
+  total_files: number;
+  folders: FolderNode[];
+  root_files: FolderFileItem[];
 }
 
 export interface GraphNode {

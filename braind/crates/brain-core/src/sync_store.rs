@@ -15,6 +15,7 @@ use crate::domain::Actor;
 use crate::domain::frontmatter::{
     derive_slug, ensure_uuidv7, parse_frontmatter, serialize_document,
 };
+use crate::domain::taxonomy::TaxonomyManifest;
 use crate::domain::zone::{SecurityZone, ZoneEvaluation, ZoneGatekeeper};
 use crate::error::{BrainError, BrainResult};
 use crate::parser::ofm::{parse_ofm, rewrite_path_qualified_wikilinks};
@@ -53,6 +54,7 @@ pub struct ReindexStats {
 pub struct SyncStore {
     vault_dir: PathBuf,
     db: Arc<BrainDb>,
+    taxonomy_path: Option<PathBuf>,
 }
 
 type RawLinks = Vec<(String, String)>;
@@ -60,7 +62,24 @@ type IndexedWithLinks = (IndexedFileInfo, RawLinks);
 
 impl SyncStore {
     pub fn new(vault_dir: PathBuf, db: Arc<BrainDb>) -> Self {
-        Self { vault_dir, db }
+        Self {
+            vault_dir,
+            db,
+            taxonomy_path: None,
+        }
+    }
+
+    pub fn with_taxonomy_path(mut self, taxonomy_path: PathBuf) -> Self {
+        self.taxonomy_path = Some(taxonomy_path);
+        self
+    }
+
+    pub fn load_taxonomy(&self) -> TaxonomyManifest {
+        let path = self
+            .taxonomy_path
+            .clone()
+            .unwrap_or_else(|| self.vault_dir.join("_system/taxonomy.yaml"));
+        TaxonomyManifest::load_or_default(&path)
     }
 
     pub fn vault_dir(&self) -> &Path {
@@ -423,6 +442,7 @@ impl SyncStore {
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut pending_links: Vec<(String, Vec<(String, String)>)> = Vec::new();
         let actor = Actor::Human("reindex".to_string());
+        let taxonomy = self.load_taxonomy();
 
         for entry in WalkDir::new(&self.vault_dir).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
@@ -454,7 +474,7 @@ impl SyncStore {
                 Err(_) => continue,
             };
 
-            match self.index_markdown_content_inner(&rel_str, &raw, 0, &actor, false)? {
+            match self.index_markdown_content_inner(&rel_str, &raw, 0, &actor, false, &taxonomy)? {
                 Some((info, raw_links)) => {
                     seen_paths.insert(rel_str);
                     stats.indexed_notes += 1;
@@ -500,7 +520,8 @@ impl SyncStore {
         sync_seq: i64,
         actor: &Actor,
     ) -> BrainResult<Option<IndexedFileInfo>> {
-        let res = self.index_markdown_content_inner(rel_path, raw, sync_seq, actor, true)?;
+        let taxonomy = self.load_taxonomy();
+        let res = self.index_markdown_content_inner(rel_path, raw, sync_seq, actor, true, &taxonomy)?;
         Ok(res.map(|(info, _)| info))
     }
 
@@ -511,6 +532,7 @@ impl SyncStore {
         sync_seq: i64,
         actor: &Actor,
         resolve_edges_now: bool,
+        taxonomy: &TaxonomyManifest,
     ) -> BrainResult<Option<IndexedWithLinks>> {
         let mut parsed_doc = parse_frontmatter(raw);
         let zone_eval = ZoneGatekeeper::evaluate(rel_path, &parsed_doc.frontmatter, raw);
@@ -564,13 +586,18 @@ impl SyncStore {
             .join(" ");
         let tags_text = ofm.tags.join(" ");
 
+        let effective_tree_path = taxonomy.resolve_effective_tree_path(
+            parsed_doc.frontmatter.tree_path.as_deref(),
+            rel_path,
+        );
+
         let upsert = NoteUpsert {
             id: note_id.clone(),
             rel_path: rel_path.to_string(),
             slug,
             title: ofm.title.clone(),
             security_zone: zone_eval.zone,
-            tree_path: parsed_doc.frontmatter.tree_path.clone(),
+            tree_path: effective_tree_path,
             tree_facets: parsed_doc.frontmatter.tree_facets.clone(),
             note_type: parsed_doc.frontmatter.note_type.clone(),
             maturity: parsed_doc.frontmatter.maturity,

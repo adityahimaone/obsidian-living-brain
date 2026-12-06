@@ -1194,6 +1194,7 @@ select:focus-visible,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   font-family: var(--font-mono);
   text-transform: uppercase;
@@ -1201,14 +1202,67 @@ select:focus-visible,
   color: var(--ink-3);
 }
 
+.sidebar-mode-tabs {
+  width: 100%;
+}
+
+.sidebar-mode-list {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--bg);
+}
+
+.sidebar-mode-list .ui-tabs-indicator {
+  border-color: var(--border-strong);
+}
+
+.sidebar-mode-list .sidebar-mode-tab {
+  width: 100%;
+  justify-content: center;
+  height: 25px;
+  padding: 0 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.sidebar-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
 .sidebar-filter-input {
   width: 100%;
   height: 28px;
-  padding: 0 8px;
+  padding: 0 24px 0 8px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   font-size: 12.5px;
+  transition: border-color 140ms ease;
+}
+
+.sidebar-filter-input:focus {
+  border-color: var(--accent);
+}
+
+.sidebar-filter-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
 }
 
 .zone-filter-row {
@@ -1313,10 +1367,64 @@ select:focus-visible,
   transition: background-color 120ms ease, color 120ms ease;
 }
 
+.tree-row > svg,
+.tree-note-link > svg {
+  flex-shrink: 0;
+}
+
 .tree-note-link.active {
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 500;
+}
+
+.tree-unclassified-section {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.folder-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.folder-file-ext {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.tree-show-more-row {
+  padding-top: 2px;
+  padding-bottom: 4px;
+}
+
+.tree-show-more-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    transform 140ms var(--ease-out);
+}
+
+.tree-show-more-btn:active {
+  transform: scale(0.97);
 }
 
 /* Sidebar Compact Device Sync Widget */
@@ -1433,6 +1541,23 @@ select:focus-visible,
 .sidebar-device-sync-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.sidebar-device-peers-toggle {
+  margin-top: 8px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
 }
 
 .sidebar-device-footer {
@@ -2577,6 +2702,23 @@ select:focus-visible,
     color: var(--ink);
   }
 
+  .sidebar-filter-clear:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+
+  .tree-show-more-btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--ink);
+  }
+
+  .sidebar-device-peers-toggle:hover {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--ink-2);
+  }
+
   .sidebar-device-trigger:hover {
     background: var(--surface-hover);
   }
@@ -2708,6 +2850,7 @@ select:focus-visible,
   .stat-card,
   .domain-card,
   .sidebar-device-sync-btn,
+  .tree-show-more-btn,
   .device-sync-feedback-close {
     transition-property: opacity, background-color, border-color, color;
     transition-duration: 120ms;
@@ -2731,6 +2874,7 @@ select:focus-visible,
   .stat-card:active,
   .domain-card:active,
   .sidebar-device-sync-btn:active,
+  .tree-show-more-btn:active,
   .device-sync-feedback-close:active {
     transform: none;
   }

@@ -165,6 +165,7 @@ async fn full_vault_lock_gate_ssr_and_cache_control() {
         "/api/notes/public-guide",
         "/api/notes/private-architecture",
         "/api/tree",
+        "/api/folders",
         "/api/graph",
         "/api/canvases",
         "/api/canvases/knowledge-tree",
@@ -1255,4 +1256,111 @@ async fn remote_trigger_device_sync_pushes_ws_and_queues_offline() {
         saw_queued_sync_now,
         "offline device should receive queued sync_now upon reconnecting"
     );
+}
+
+#[tokio::test]
+async fn folders_endpoint_and_inferred_tree_branches_end_to_end() {
+    let h = spawn_harness().await;
+    let client = reqwest::Client::new();
+
+    // Seed real Obsidian-style folders WITHOUT tree_path frontmatter + a canvas file
+    fs::create_dir_all(h.vault_dir.join("New-CPNS-2026/SKD/TWK")).unwrap();
+    fs::write(
+        h.vault_dir.join("New-CPNS-2026/SKD/TWK/UUD-1945.md"),
+        "# UUD 1945\n\nPasal-pasal penting.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(h.vault_dir.join("Notes/Skills")).unwrap();
+    fs::write(
+        h.vault_dir.join("Notes/Skills/gsap-motion.md"),
+        "# GSAP Motion\n\nScrollTrigger notes.\n",
+    )
+    .unwrap();
+    fs::write(
+        h.vault_dir.join("60-Canvases/Knowledge Tree.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+    fs::write(h.vault_dir.join("README.md"), "# Vault Root Note\n").unwrap();
+
+    h.state.store.reindex_vault().unwrap();
+
+    // Owner login
+    let login_res = client
+        .post(format!("{}/api/auth/dev-login", h.public_url))
+        .json(&json!({ "token": "test-owner-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), 200);
+    let cookie = login_res
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. GET /api/folders returns complete nested folder structure + canvases + root_files
+    let folders_res = client
+        .get(format!("{}/api/folders", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(folders_res.status(), 200);
+    let folders_body: Value = folders_res.json().await.unwrap();
+    assert_eq!(folders_body["total_notes"], 6);
+    assert_eq!(folders_body["total_canvases"], 1);
+    assert_eq!(folders_body["total_files"], 7);
+    assert_eq!(folders_body["root_files"].as_array().unwrap().len(), 1);
+    assert_eq!(folders_body["root_files"][0]["rel_path"], "README.md");
+
+    let top_names: Vec<&str> = folders_body["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert!(top_names.contains(&"New-CPNS-2026"));
+    assert!(top_names.contains(&"Notes"));
+    assert!(top_names.contains(&"60-Canvases"));
+    assert!(!top_names.contains(&"Keys"));
+    assert!(!top_names.contains(&"Finance"));
+
+    // 2. GET /api/tree includes inferred branches + Vault / Other for unmatched root note
+    let tree_res = client
+        .get(format!("{}/api/tree", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tree_res.status(), 200);
+    let tree_body: Value = tree_res.json().await.unwrap();
+    assert_eq!(tree_body["total_notes"], 6);
+    assert_eq!(tree_body["unclassified_count"], 1);
+    assert_eq!(tree_body["unclassified_notes"].as_array().unwrap().len(), 1);
+
+    let roots = tree_body["roots"].as_array().unwrap();
+    let study = roots.iter().find(|r| r["id"] == "study").unwrap();
+    assert_eq!(study["note_count"], 1);
+    let skills = roots.iter().find(|r| r["id"] == "skills").unwrap();
+    assert_eq!(skills["note_count"], 1);
+    let other = roots.iter().find(|r| r["id"] == "unclassified").unwrap();
+    assert_eq!(other["label"], "Vault / Other");
+    assert_eq!(other["note_count"], 1);
+
+    // 3. GET /api/notes?limit=5000 succeeds and returns all 6 notes cleanly
+    let notes_res = client
+        .get(format!("{}/api/notes?limit=5000", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notes_res.status(), 200);
+    let notes_body: Value = notes_res.json().await.unwrap();
+    assert_eq!(notes_body["notes"].as_array().unwrap().len(), 6);
 }

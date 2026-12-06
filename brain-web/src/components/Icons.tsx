@@ -97,6 +97,26 @@ export const IconFile = ({ size = 14, className }: IconProps) => (
   </svg>
 );
 
+export const IconFolder = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.17a1.5 1.5 0 0 1 1.06.44l1.33 1.33a1.5 1.5 0 0 0 1.06.44H19.5A1.5 1.5 0 0 1 21 8.71V17.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+  </svg>
+);
+
+export const IconFolderOpen = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M3 7a2 2 0 0 1 2-2h3.9a1.5 1.5 0 0 1 1.06.44l1.1 1.12a1.5 1.5 0 0 0 1.06.44H19a2 2 0 0 1 2 2v1H5.8a1.5 1.5 0 0 0-1.45 1.12L3 16.5z" />
+    <path d="M4.35 11.12A1.5 1.5 0 0 1 5.8 10h14.45a1.2 1.2 0 0 1 1.16 1.52l-1.5 5.6A2 2 0 0 1 17.98 18.6H4.8a1.8 1.8 0 0 1-1.74-2.26z" />
+  </svg>
+);
+
+export const IconInbox = ({ size = 14, className }: IconProps) => (
+  <svg {...base(size, className)}>
+    <path d="M4 13h4.5l1.5 2.5h4l1.5-2.5H20" />
+    <path d="M5.45 5.11 3 13v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5l-2.45-7.89A2 2 0 0 0 16.64 4H7.36a2 2 0 0 0-1.91 1.11z" />
+  </svg>
+);
+
 export const IconEdit = ({ size = 14, className }: IconProps) => (
   <svg {...base(size, className)}>
     <path d="M12 20h9" />

@@ -90,6 +90,7 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
             get(web::api::get_note_by_slug).put(web::api::put_note_by_slug),
         )
         .route("/api/tree", get(web::api::get_tree))
+        .route("/api/folders", get(web::api::get_folders))
         .route("/api/graph", get(web::api::get_graph))
         .route("/api/canvases", get(web::api::get_canvases))
         .route("/api/canvases/{slug}", get(web::api::get_canvas_by_slug))
