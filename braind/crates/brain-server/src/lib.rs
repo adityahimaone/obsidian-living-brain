@@ -97,6 +97,7 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
         .route("/api/assets/{*path}", get(web::api::get_asset))
         .route("/api/events", get(web::api::get_events_sse))
         .route("/api/devices", get(web::api::get_devices))
+        .route("/api/devices/sync", post(web::api::post_devices_sync))
         // Owner Studio (strict 404 when unauthenticated!)
         .route(
             "/api/studio/triage",
@@ -164,6 +165,10 @@ pub fn build_tailnet_router(state: Arc<AppState>) -> Router {
             post(sync::ws::plugin_post_tree_rebuild),
         )
         .route("/api/plugin/devices", get(sync::ws::plugin_get_devices))
+        .route(
+            "/api/plugin/devices/sync",
+            post(sync::ws::plugin_post_devices_sync),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -179,5 +184,9 @@ pub fn build_unix_router(state: Arc<AppState>) -> Router {
             post(sync::ws::plugin_post_tree_rebuild),
         )
         .route("/api/plugin/devices", get(sync::ws::plugin_get_devices))
+        .route(
+            "/api/plugin/devices/sync",
+            post(sync::ws::plugin_post_devices_sync),
+        )
         .with_state(state)
 }

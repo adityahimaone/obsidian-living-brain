@@ -211,8 +211,19 @@ export default class BrainCompanionPlugin extends Plugin {
   /* ======================== Persistence ======================== */
 
   private async loadPluginState(): Promise<void> {
-    const raw = (await this.loadData()) as Partial<PersistedPluginData> | null;
-    const savedSettings = raw?.settings ?? ({} as Partial<BrainCompanionSettings>);
+    const raw = (await this.loadData()) as
+      | (Partial<PersistedPluginData> &
+          Partial<BrainCompanionSettings> & { token?: string })
+      | null;
+    const savedSettings: Partial<BrainCompanionSettings> & { token?: string } =
+      raw?.settings ?? (raw ?? {});
+    const resolvedToken =
+      typeof savedSettings.bearerToken === "string" &&
+      savedSettings.bearerToken.trim().length > 0
+        ? savedSettings.bearerToken
+        : typeof savedSettings.token === "string"
+          ? savedSettings.token
+          : undefined;
     const hasDeviceId =
       typeof savedSettings.deviceId === "string" &&
       savedSettings.deviceId.trim().length > 0;
@@ -224,6 +235,7 @@ export default class BrainCompanionPlugin extends Plugin {
       ...DEFAULT_SETTINGS,
       deviceName: detectDefaultDeviceName(this.detectedPlatform),
       ...savedSettings,
+      ...(resolvedToken !== undefined ? { bearerToken: resolvedToken } : {}),
       deviceId,
       excludedPrefixes:
         Array.isArray(savedSettings.excludedPrefixes) &&

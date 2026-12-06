@@ -16,6 +16,7 @@ import type {
   StagedProposal,
   StudioActivityResponse,
   TriageItem,
+  TriggerDeviceSyncResponse,
 } from '@/types/brain';
 import { slugify } from './format';
 
@@ -619,6 +620,36 @@ export const brainApi = {
       head_seq: Number(raw.head_seq ?? 0),
       total_files: Number(raw.total_files ?? 0),
       devices,
+    };
+  },
+
+  async triggerDeviceSync(deviceId?: string): Promise<TriggerDeviceSyncResponse> {
+    if (IS_DEMO_MODE) {
+      if (deviceId) {
+        return {
+          triggered: [deviceId],
+          offline_queued: [],
+          message: `Triggered sync on ${deviceId}`,
+        };
+      }
+      return {
+        triggered: ['MacBook Pro', 'Windows RTX 4070'],
+        offline_queued: ['Android S24'],
+        message: 'Triggered sync on MacBook Pro, Windows RTX 4070 · Queued for Android S24 (offline)',
+      };
+    }
+    const payload = deviceId ? { device_id: deviceId } : {};
+    const raw = await fetchJson<Record<string, unknown>>('/api/devices/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const triggered = asArray<unknown>(raw.triggered).map(String);
+    const offline_queued = asArray<unknown>(raw.offline_queued).map(String);
+    const message = typeof raw.message === 'string' ? raw.message : '';
+    return {
+      triggered,
+      offline_queued,
+      message,
     };
   },
 

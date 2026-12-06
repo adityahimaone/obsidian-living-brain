@@ -14,6 +14,7 @@ import {
   TreeRebuildResponse,
   TriageDecisionAction,
   TriageItem,
+  TriggerDeviceSyncResponse,
 } from "./types";
 import { normalizeHttpUrl, normalizePlatform } from "./utils";
 
@@ -290,6 +291,15 @@ export class BrainApiClient {
       total_files: totalFiles,
       devices: rawDevices.map((d) => normalizeDeviceStatus(d, headSeq, totalFiles)),
     };
+  }
+
+  async triggerDeviceSync(deviceId?: string): Promise<TriggerDeviceSyncResponse> {
+    const payload = deviceId?.trim() ? { device_id: deviceId.trim() } : {};
+    return this.requestJson<TriggerDeviceSyncResponse>(
+      "POST",
+      "/api/plugin/devices/sync",
+      payload
+    );
   }
 }
 

@@ -5,7 +5,6 @@ import { colorForDomain, maturityLabel } from '@/lib/format';
 import { Link } from '@/lib/router';
 import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type { KnowledgeTreeNode } from '@/types/brain';
-import { DitherBackdrop } from '@/components/DitherSurface';
 import { UiButton, UiTooltip } from '@/components/ui';
 import {
   IconFile,
@@ -387,7 +386,6 @@ export default function TreeExplorerPage() {
       </div>
 
       <div ref={stageRef} className="stage-canvas-wrap stage-viewport-guard">
-        <DitherBackdrop level={0.05} cell={4} />
         <svg
           ref={svgRef}
           className="stage-interactive-surface"

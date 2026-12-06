@@ -5,7 +5,7 @@ import { colorForDomain } from '@/lib/format';
 import { useRouter } from '@/lib/router';
 import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type { GraphEdge, GraphNode } from '@/types/brain';
-import { DitherBackdrop, DitherSkeleton } from '@/components/DitherSurface';
+import { DitherSkeleton } from '@/components/DitherSurface';
 import { UiButton, UiTooltip } from '@/components/ui';
 import { IconMaximize, IconMinus, IconPlus } from '@/components/Icons';
 
@@ -418,8 +418,6 @@ export default function GraphPage() {
       </div>
 
       <div ref={stageRef} className="stage-canvas-wrap stage-viewport-guard">
-        <DitherBackdrop level={0.07} cell={4} />
-
         {loading && rawNodes.length === 0 ? (
           <div className="empty-state" style={{ position: 'relative', zIndex: 2, maxWidth: 340, margin: '48px auto' }}>
             <DitherSkeleton height={14} width="65%" />

@@ -59,6 +59,12 @@ export interface DevicesResponse {
   devices: DeviceSyncStatus[];
 }
 
+export interface TriggerDeviceSyncResponse {
+  triggered: string[];
+  offline_queued: string[];
+  message: string;
+}
+
 export interface NoteSummary {
   id: string;
   slug: string;

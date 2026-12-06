@@ -23,9 +23,9 @@ use brain_core::{
 use crate::auth::{authenticate_bearer, authenticate_raw_token};
 use crate::state::{AppState, WsBroadcastFrame};
 use crate::web::api::{
-    build_devices_response, execute_conflict_resolution, execute_jev_classify,
-    execute_proposal_decision, execute_triage_decision, format_conflicts, format_proposals,
-    format_triage_items,
+    TriggerDeviceSyncRequest, build_devices_response, execute_conflict_resolution,
+    execute_jev_classify, execute_proposal_decision, execute_triage_decision,
+    execute_trigger_device_sync, format_conflicts, format_proposals, format_triage_items,
 };
 
 // --- WebSocket Wire Frames ---
@@ -137,6 +137,11 @@ enum ServerWsFrame {
         conflict_count: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         fork_path: Option<String>,
+    },
+    SyncNow {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+        requested_at: String,
     },
     Pong,
     Error {
@@ -361,6 +366,16 @@ async fn handle_ws_connection(
     }
 
     state.register_ws_device(&device_id);
+    if state.take_pending_device_sync(&device_id) {
+        let frame = ServerWsFrame::SyncNow {
+            target_device_id: Some(device_id.clone()),
+            requested_at: chrono::Utc::now().to_rfc3339(),
+        };
+        if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+            state.unregister_ws_device(&device_id);
+            return;
+        }
+    }
     if let Ok(dev_status) = state.db.upsert_device_status(
         &DeviceSyncUpsert {
             device_id: device_id.clone(),
@@ -403,6 +418,15 @@ async fn handle_ws_connection(
                                     state.unregister_ws_device(&device_id);
                                     device_id = id;
                                     state.register_ws_device(&device_id);
+                                    if state.take_pending_device_sync(&device_id) {
+                                        let frame = ServerWsFrame::SyncNow {
+                                            target_device_id: Some(device_id.clone()),
+                                            requested_at: chrono::Utc::now().to_rfc3339(),
+                                        };
+                                        if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                                 if let Some(p) = auth_platform.filter(|s| !s.trim().is_empty()) {
                                     platform = p;
@@ -437,6 +461,15 @@ async fn handle_ws_connection(
                                     state.unregister_ws_device(&device_id);
                                     device_id = id;
                                     state.register_ws_device(&device_id);
+                                    if state.take_pending_device_sync(&device_id) {
+                                        let frame = ServerWsFrame::SyncNow {
+                                            target_device_id: Some(device_id.clone()),
+                                            requested_at: chrono::Utc::now().to_rfc3339(),
+                                        };
+                                        if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                                 if let Some(p) = status_platform.filter(|s| !s.trim().is_empty()) {
                                     platform = p;
@@ -708,6 +741,24 @@ async fn handle_ws_connection(
                         };
                         if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
                             break;
+                        }
+                    }
+                    Ok(WsBroadcastFrame::SyncNow {
+                        target_device_id,
+                        requested_at,
+                    }) => {
+                        let matches_device = match target_device_id.as_deref() {
+                            None => true,
+                            Some(tid) => tid == device_id,
+                        };
+                        if matches_device {
+                            let frame = ServerWsFrame::SyncNow {
+                                target_device_id,
+                                requested_at,
+                            };
+                            if send_frame(&mut ws_tx_sink, &frame).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -1003,6 +1054,18 @@ pub async fn plugin_get_devices(
         return err.into_response();
     }
     build_devices_response(&state)
+}
+
+pub async fn plugin_post_devices_sync(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Option<Json<TriggerDeviceSyncRequest>>,
+) -> Response {
+    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+        return err.into_response();
+    }
+    let target_device_id = body.and_then(|Json(b)| b.device_id);
+    execute_trigger_device_sync(&state, target_device_id)
 }
 
 pub async fn plugin_post_tree_rebuild(

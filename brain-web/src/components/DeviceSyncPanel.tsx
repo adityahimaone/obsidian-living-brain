@@ -1,6 +1,12 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
+import { brainApi } from '@/lib/api';
 import { formatRelativeTime } from '@/lib/format';
-import type { DeviceSyncState, DeviceSyncStatus } from '@/types/brain';
+import type {
+  DeviceSyncState,
+  DeviceSyncStatus,
+  TriggerDeviceSyncResponse,
+} from '@/types/brain';
 import { DitherProgressBar, DitherSkeleton } from '@/components/DitherSurface';
 import type { DitherTone } from '@/components/DitherSurface';
 import {
@@ -11,14 +17,131 @@ import {
   UiTooltip,
 } from '@/components/ui';
 import {
+  IconAlert,
+  IconCheck,
   IconChevronDown,
   IconDevices,
   IconLaptop,
+  IconLoader,
   IconMonitor,
   IconRefresh,
   IconServer,
   IconSmartphone,
+  IconX,
 } from '@/components/Icons';
+
+interface InlineSyncNotice {
+  kind: 'success' | 'info' | 'error';
+  text: string;
+}
+
+function formatSyncFeedback(
+  res: TriggerDeviceSyncResponse,
+  devices: DeviceSyncStatus[],
+): string {
+  if (res.message && res.message.trim().length > 0) {
+    return res.message.trim();
+  }
+  const nameById = new Map(devices.map((d) => [d.device_id, d.device_name]));
+  const label = (idOrName: string) => nameById.get(idOrName) || idOrName;
+  const parts: string[] = [];
+  if (res.triggered.length > 0) {
+    parts.push(`Triggered sync on ${res.triggered.map(label).join(', ')}`);
+  }
+  if (res.offline_queued.length > 0) {
+    parts.push(`Queued for ${res.offline_queued.map(label).join(', ')} (offline)`);
+  }
+  return parts.join(' · ') || 'Sync signal dispatched.';
+}
+
+function useRemoteDeviceSync(devices: DeviceSyncStatus[]) {
+  const { refreshDevices, pushToast } = useBrain();
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [pendingIds, setPendingIds] = useState<Record<string, boolean>>({});
+  const [inlineNotice, setInlineNotice] = useState<InlineSyncNotice | null>(null);
+  const clearTimerRef = useRef<number | null>(null);
+  const followUpTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current != null) window.clearTimeout(clearTimerRef.current);
+      if (followUpTimerRef.current != null) window.clearTimeout(followUpTimerRef.current);
+    };
+  }, []);
+
+  const showInlineNotice = useCallback((notice: InlineSyncNotice) => {
+    setInlineNotice(notice);
+    if (clearTimerRef.current != null) window.clearTimeout(clearTimerRef.current);
+    clearTimerRef.current = window.setTimeout(() => {
+      setInlineNotice(null);
+    }, 6500);
+  }, []);
+
+  const triggerSync = useCallback(
+    async (device?: DeviceSyncStatus) => {
+      const targetId = device?.device_id;
+      if (targetId) {
+        setPendingIds((prev) => ({ ...prev, [targetId]: true }));
+      } else {
+        setSyncingAll(true);
+      }
+
+      try {
+        const res = await brainApi.triggerDeviceSync(targetId);
+        const text = formatSyncFeedback(res, devices);
+        const kind: InlineSyncNotice['kind'] =
+          res.triggered.length > 0 ? 'success' : 'info';
+
+        showInlineNotice({ kind, text });
+        pushToast({
+          kind,
+          title: targetId
+            ? `Sync requested · ${device?.device_name ?? targetId}`
+            : 'Remote sync dispatched',
+          detail: text,
+        });
+
+        void refreshDevices();
+        if (followUpTimerRef.current != null) {
+          window.clearTimeout(followUpTimerRef.current);
+        }
+        followUpTimerRef.current = window.setTimeout(() => {
+          void refreshDevices();
+        }, 1600);
+      } catch (err) {
+        const detail =
+          err instanceof Error ? err.message : 'Unable to reach braind sync endpoint.';
+        showInlineNotice({ kind: 'error', text: detail });
+        pushToast({
+          kind: 'error',
+          title: targetId
+            ? `Sync failed · ${device?.device_name ?? targetId}`
+            : 'Sync All failed',
+          detail,
+        });
+      } finally {
+        if (targetId) {
+          setPendingIds((prev) => {
+            const next = { ...prev };
+            delete next[targetId];
+            return next;
+          });
+        } else {
+          setSyncingAll(false);
+        }
+      }
+    },
+    [devices, pushToast, refreshDevices, showInlineNotice],
+  );
+
+  return {
+    syncingAll,
+    pendingIds,
+    inlineNotice,
+    clearInlineNotice: () => setInlineNotice(null),
+    triggerSync,
+  };
+}
 
 function PlatformIcon({
   platform,
@@ -73,9 +196,18 @@ function platformLabel(platform: string, role: string): string {
   }
 }
 
-function DeviceRowCard({ device }: { device: DeviceSyncStatus }) {
+function DeviceRowCard({
+  device,
+  syncPending,
+  onTriggerSync,
+}: {
+  device: DeviceSyncStatus;
+  syncPending: boolean;
+  onTriggerSync: (device: DeviceSyncStatus) => void;
+}) {
   const badge = stateBadgeMeta(device.state);
   const pct = Math.max(0, Math.min(100, Math.round(device.progress_pct)));
+  const isClient = device.role !== 'hub';
 
   return (
     <div className="device-sync-card" data-device-id={device.device_id}>
@@ -96,6 +228,28 @@ function DeviceRowCard({ device }: { device: DeviceSyncStatus }) {
         <div className="device-sync-right">
           <span className={`pill ${badge.pillClass}`}>{badge.label}</span>
           <span className="device-sync-pct mono tabular">{pct}%</span>
+          {isClient && (
+            <UiTooltip
+              label={
+                device.is_ws_connected
+                  ? `Trigger immediate sync on ${device.device_name}`
+                  : `Queue sync for ${device.device_name} (will run on reconnect)`
+              }
+              side="top"
+            >
+              <UiButton
+                size="sm"
+                className="device-sync-row-btn"
+                disabled={syncPending}
+                onClick={() => onTriggerSync(device)}
+                aria-label={`Sync ${device.device_name}`}
+                data-sync-device={device.device_id}
+              >
+                {syncPending ? <IconLoader size={11} /> : <IconRefresh size={11} />}
+                <span>{syncPending ? 'Syncing' : 'Sync'}</span>
+              </UiButton>
+            </UiTooltip>
+          )}
         </div>
       </div>
 
@@ -124,11 +278,13 @@ export function DeviceSyncPanel() {
   const { devices, devicesLoading, refreshDevices } = useBrain();
   const list = devices?.devices ?? [];
   const syncedCount = list.filter((d) => d.state === 'synced').length;
+  const { syncingAll, pendingIds, inlineNotice, clearInlineNotice, triggerSync } =
+    useRemoteDeviceSync(list);
 
   return (
     <section className="panel device-sync-panel" aria-label="Per-Device Sync Status">
       <div className="panel-head">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <IconDevices size={14} />
           <h2 className="panel-title">Device Sync Mesh</h2>
           <span className="pill tabular">
@@ -140,19 +296,60 @@ export function DeviceSyncPanel() {
             </span>
           )}
         </div>
-        <UiTooltip label="Refresh device telemetry" side="left">
-          <UiButton
-            size="sm"
-            variant="ghost"
-            onClick={() => void refreshDevices()}
-            disabled={devicesLoading}
-            aria-label="Refresh device sync status"
-          >
-            <IconRefresh size={13} className={devicesLoading ? 'spin' : undefined} />
-            <span>Refresh</span>
-          </UiButton>
-        </UiTooltip>
+        <div className="device-sync-header-actions">
+          <UiTooltip label="Trigger remote sync on all connected client devices" side="left">
+            <UiButton
+              size="sm"
+              variant="primary"
+              className="device-sync-all-btn"
+              onClick={() => void triggerSync()}
+              disabled={syncingAll || list.length === 0}
+              aria-label="Sync all devices"
+              data-sync-action="all"
+            >
+              {syncingAll ? <IconLoader size={12} /> : <IconRefresh size={12} />}
+              <span>{syncingAll ? 'Syncing…' : 'Sync All'}</span>
+            </UiButton>
+          </UiTooltip>
+          <UiTooltip label="Refresh device telemetry" side="left">
+            <UiButton
+              size="sm"
+              variant="ghost"
+              onClick={() => void refreshDevices()}
+              disabled={devicesLoading}
+              aria-label="Refresh device sync status"
+            >
+              <IconRefresh size={13} className={devicesLoading ? 'spin' : undefined} />
+              <span>Refresh</span>
+            </UiButton>
+          </UiTooltip>
+        </div>
       </div>
+
+      {inlineNotice && (
+        <div
+          role={inlineNotice.kind === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          className={`device-sync-feedback is-${inlineNotice.kind}`}
+        >
+          <span className="device-sync-feedback-body">
+            {inlineNotice.kind === 'error' ? (
+              <IconAlert size={13} />
+            ) : (
+              <IconCheck size={13} />
+            )}
+            <span>{inlineNotice.text}</span>
+          </span>
+          <button
+            type="button"
+            className="device-sync-feedback-close"
+            onClick={clearInlineNotice}
+            aria-label="Dismiss sync status"
+          >
+            <IconX size={12} />
+          </button>
+        </div>
+      )}
 
       <div className="device-sync-grid">
         {devicesLoading && list.length === 0 ? (
@@ -174,7 +371,14 @@ export function DeviceSyncPanel() {
             live per-device sync progress.
           </div>
         ) : (
-          list.map((device) => <DeviceRowCard key={device.device_id} device={device} />)
+          list.map((device) => (
+            <DeviceRowCard
+              key={device.device_id}
+              device={device}
+              syncPending={Boolean(pendingIds[device.device_id]) || syncingAll}
+              onTriggerSync={(d) => void triggerSync(d)}
+            />
+          ))
         )}
       </div>
     </section>
@@ -188,11 +392,13 @@ export function DeviceSyncPanel() {
 export function SidebarDeviceWidget() {
   const { devices, devicesLoading } = useBrain();
   const list = devices?.devices ?? [];
+  const clientDevices = list.filter((d) => d.role !== 'hub');
   const onlineCount = list.filter((d) => d.is_ws_connected || d.is_tailscale_online).length;
   const avgPct =
     list.length > 0
       ? Math.round(list.reduce((sum, d) => sum + d.progress_pct, 0) / list.length)
       : 0;
+  const { syncingAll, pendingIds, inlineNotice, triggerSync } = useRemoteDeviceSync(list);
 
   return (
     <div className="sidebar-device-widget" aria-label="Connected device sync summary">
@@ -216,29 +422,73 @@ export function SidebarDeviceWidget() {
               {devicesLoading ? 'Discovering peers...' : 'Waiting for Tailnet peers'}
             </div>
           ) : (
-            <div className="sidebar-device-list">
-              {list.map((device) => {
-                const badge = stateBadgeMeta(device.state);
-                const pct = Math.max(0, Math.min(100, Math.round(device.progress_pct)));
-                return (
-                  <div key={device.device_id} className="sidebar-device-row">
-                    <div className="sidebar-device-row-head">
-                      <span className="sidebar-device-row-name">
-                        <PlatformIcon platform={device.platform} role={device.role} size={12} />
-                        <span className="tree-label">{device.device_name}</span>
-                      </span>
-                      <span className="mono tabular sidebar-device-pct">{pct}%</span>
+            <>
+              <div className="sidebar-device-list">
+                {list.map((device) => {
+                  const badge = stateBadgeMeta(device.state);
+                  const pct = Math.max(0, Math.min(100, Math.round(device.progress_pct)));
+                  const isClient = device.role !== 'hub';
+                  const isPending = Boolean(pendingIds[device.device_id]) || syncingAll;
+                  return (
+                    <div key={device.device_id} className="sidebar-device-row">
+                      <div className="sidebar-device-row-head">
+                        <span className="sidebar-device-row-name">
+                          <PlatformIcon platform={device.platform} role={device.role} size={12} />
+                          <span className="tree-label">{device.device_name}</span>
+                        </span>
+                        <span className="sidebar-device-row-actions">
+                          <span className="mono tabular sidebar-device-pct">{pct}%</span>
+                          {isClient && (
+                            <UiTooltip label={`Trigger sync on ${device.device_name}`} side="top">
+                              <button
+                                type="button"
+                                className="sidebar-device-sync-btn"
+                                disabled={isPending}
+                                onClick={() => void triggerSync(device)}
+                                aria-label={`Trigger sync on ${device.device_name}`}
+                                data-sidebar-sync-device={device.device_id}
+                              >
+                                {isPending ? <IconLoader size={11} /> : <IconRefresh size={11} />}
+                              </button>
+                            </UiTooltip>
+                          )}
+                        </span>
+                      </div>
+                      <DitherProgressBar
+                        value={pct}
+                        tone={badge.tone}
+                        compact
+                        label={`${device.device_name} ${pct}%`}
+                      />
                     </div>
-                    <DitherProgressBar
-                      value={pct}
-                      tone={badge.tone}
-                      compact
-                      label={`${device.device_name} ${pct}%`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+
+              {clientDevices.length > 0 && (
+                <div className="sidebar-device-footer">
+                  <UiButton
+                    size="sm"
+                    className="sidebar-device-sync-all-btn"
+                    disabled={syncingAll}
+                    onClick={() => void triggerSync()}
+                    aria-label="Sync all devices from sidebar"
+                  >
+                    {syncingAll ? <IconLoader size={11} /> : <IconRefresh size={11} />}
+                    <span>{syncingAll ? 'Syncing…' : 'Sync All Devices'}</span>
+                  </UiButton>
+                </div>
+              )}
+
+              {inlineNotice && (
+                <div
+                  role={inlineNotice.kind === 'error' ? 'alert' : 'status'}
+                  className={`sidebar-device-notice is-${inlineNotice.kind}`}
+                >
+                  {inlineNotice.text}
+                </div>
+              )}
+            </>
           )}
         </UiCollapsiblePanel>
       </UiCollapsible>

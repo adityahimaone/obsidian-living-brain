@@ -120,6 +120,7 @@ export class SyncEngine {
   private statusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private catchUpInFlight: Promise<void> | null = null;
+  private syncNowInFlight: Promise<{ pushed: number; pulled: number }> | null = null;
 
   /** Tracks recently applied remote writes/deletes to prevent local FS echo loops. */
   private readonly recentlyAppliedRemote = new Map<
@@ -279,6 +280,24 @@ export class SyncEngine {
   }
 
   /**
+   * Immediately executes a bidirectional sync (remote catch-up + local dirty flush +
+   * offline queue flush + live `%` progress telemetry frames).
+   * Deduplicates concurrent triggers cleanly.
+   */
+  async syncNow(): Promise<{ pushed: number; pulled: number }> {
+    if (this.syncNowInFlight) {
+      return this.syncNowInFlight;
+    }
+    const run = this.forceFullSync();
+    this.syncNowInFlight = run;
+    try {
+      return await run;
+    } finally {
+      this.syncNowInFlight = null;
+    }
+  }
+
+  /**
    * Forces an immediate catch-up from `braind`, refreshes badge counts,
    * and scans local non-excluded files to push any offline changes.
    */
@@ -290,12 +309,48 @@ export class SyncEngine {
 
     let pushed = 0;
     const settings = this.getSettings();
-    const files = await this.vault.listFiles();
-    for (const rawPath of files) {
-      const relPath = normalizeVaultPath(rawPath);
-      if (isExcludedPath(relPath, settings.excludedPrefixes)) continue;
-      const didPush = await this.pushLocalUpsert(relPath);
-      if (didPush) pushed++;
+    const files = (await this.vault.listFiles())
+      .map((rawPath) => normalizeVaultPath(rawPath))
+      .filter((relPath) => !isExcludedPath(relPath, settings.excludedPrefixes));
+
+    if (files.length > 0 && this.isSocketOpen()) {
+      const targetTotal = Math.max(
+        this.totalFilesEstimate,
+        Object.keys(this.knownHashes).length,
+        files.length
+      );
+      this.totalFilesEstimate = targetTotal;
+      let scanned = 0;
+      let lastReportAt = Date.now();
+
+      for (const relPath of files) {
+        const didPush = await this.pushLocalUpsert(relPath);
+        scanned += 1;
+        if (didPush) {
+          pushed += 1;
+          const now = Date.now();
+          if (
+            pushed % this.progressReportEveryFiles === 0 ||
+            now - lastReportAt >= this.progressReportIntervalMs
+          ) {
+            lastReportAt = now;
+            this.emitWsStatus({
+              state: "syncing",
+              syncedFiles: Math.min(targetTotal, Object.keys(this.knownHashes).length),
+              totalFiles: targetTotal,
+              pendingOps:
+                Math.max(0, files.length - scanned) +
+                this.offlineQueue.size +
+                this.inflightPushes.size,
+            });
+          }
+        }
+      }
+    } else {
+      for (const relPath of files) {
+        const didPush = await this.pushLocalUpsert(relPath);
+        if (didPush) pushed++;
+      }
     }
 
     await this.flushOfflineQueue();
@@ -303,11 +358,11 @@ export class SyncEngine {
 
     if (this.isSocketOpen()) {
       this.setState("synced");
-      const finalCount = Object.keys(this.knownHashes).length;
+      const finalCount = Math.max(Object.keys(this.knownHashes).length, files.length);
       this.totalFilesEstimate = finalCount;
       this.emitWsStatus({
         state: this.conflictCount > 0 ? "conflict" : "synced",
-        syncedFiles: finalCount,
+        syncedFiles: Object.keys(this.knownHashes).length,
         totalFiles: finalCount,
         pendingOps: this.offlineQueue.size + this.inflightPushes.size,
       });
@@ -924,6 +979,18 @@ export class SyncEngine {
           this.notify(`Brain: ${frame.message}`, 5000);
         }
         this.emitStatus();
+        break;
+      }
+
+      case "sync_now": {
+        const target =
+          typeof frame.target_device_id === "string"
+            ? frame.target_device_id.trim()
+            : "";
+        const myDeviceId = this.getDeviceId();
+        if (!target || target === myDeviceId) {
+          await this.syncNow();
+        }
         break;
       }
 

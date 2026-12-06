@@ -290,6 +290,104 @@ pub async fn get_devices(
     build_devices_response(&state)
 }
 
+#[derive(Deserialize, Default)]
+pub struct TriggerDeviceSyncRequest {
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+pub fn execute_trigger_device_sync(
+    state: &AppState,
+    raw_device_id: Option<String>,
+) -> Response {
+    let target_device_id = raw_device_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let connected = state.connected_ws_device_ids();
+    let devices = match state.db.list_devices_with_progress(&connected) {
+        Ok((_, _, devices)) => devices,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let requested_at = state.broadcast_sync_now(target_device_id.clone());
+
+    let mut triggered = Vec::new();
+    let mut triggered_names = Vec::new();
+    let mut offline_queued = Vec::new();
+    let mut offline_names = Vec::new();
+
+    let client_devices: Vec<_> = devices
+        .into_iter()
+        .filter(|d| d.role != "hub" && d.device_id != "vps-hub")
+        .filter(|d| match target_device_id.as_deref() {
+            Some(tid) => d.device_id == tid,
+            None => true,
+        })
+        .collect();
+
+    if client_devices.is_empty()
+        && let Some(ref tid) = target_device_id
+    {
+        if connected.contains(tid) {
+            triggered.push(tid.clone());
+            triggered_names.push(tid.clone());
+        } else {
+            state.queue_offline_device_sync(tid);
+            offline_queued.push(tid.clone());
+            offline_names.push(tid.clone());
+        }
+    } else {
+        for dev in client_devices {
+            if dev.is_ws_connected {
+                triggered.push(dev.device_id);
+                triggered_names.push(dev.device_name);
+            } else {
+                state.queue_offline_device_sync(&dev.device_id);
+                offline_queued.push(dev.device_id);
+                offline_names.push(dev.device_name);
+            }
+        }
+    }
+
+    let message = match (triggered_names.is_empty(), offline_names.is_empty()) {
+        (false, false) => format!(
+            "Triggered sync on {} · Queued for {} (offline)",
+            triggered_names.join(", "),
+            offline_names.join(", ")
+        ),
+        (false, true) => format!("Triggered sync on {}", triggered_names.join(", ")),
+        (true, false) => format!("Queued sync for {} (offline)", offline_names.join(", ")),
+        (true, true) => "No client devices connected yet; sync broadcast sent".to_string(),
+    };
+
+    Json(serde_json::json!({
+        "triggered": triggered,
+        "offline_queued": offline_queued,
+        "requested_at": requested_at,
+        "message": message,
+    }))
+    .into_response()
+}
+
+pub async fn post_devices_sync(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    body: Option<Json<TriggerDeviceSyncRequest>>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+    let target_device_id = body.and_then(|Json(b)| b.device_id);
+    execute_trigger_device_sync(&state, target_device_id)
+}
+
 #[derive(Deserialize)]
 pub struct ListNotesQuery {
     pub tree_path: Option<String>,

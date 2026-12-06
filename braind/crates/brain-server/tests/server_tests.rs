@@ -1048,3 +1048,211 @@ async fn per_device_sync_telemetry_and_tailscale_discovery() {
     assert_eq!(s24_done["progress_pct"], 100);
     assert_eq!(s24_done["state"], "synced");
 }
+
+#[tokio::test]
+async fn remote_trigger_device_sync_pushes_ws_and_queues_offline() {
+    let h = spawn_harness().await;
+    let http = reqwest::Client::new();
+
+    // Unauthenticated POST /api/devices/sync must be rejected (401)
+    let unauth = http
+        .post(format!("{}/api/devices/sync", h.public_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Unauthenticated POST /api/plugin/devices/sync must be rejected (401)
+    let unauth_plugin = http
+        .post(format!("{}/api/plugin/devices/sync", h.tailnet_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_plugin.status(), 401);
+
+    // Authenticate owner on public plane
+    let login = http
+        .post(format!("{}/api/auth/dev-login", h.public_url))
+        .json(&json!({ "token": "test-owner-secret" }))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Connect MacBook Pro over WS
+    let ws_mac_url = format!(
+        "{}/sync/ws?device=MacBook%20Pro&device_id=dev-mac-pro&platform=macos&since=0&token=companion-token-789",
+        h.tailnet_ws_url
+    );
+    let (mut ws_mac, _) = tokio_tungstenite::connect_async(&ws_mac_url).await.unwrap();
+    // Drain initial catch-up deltas + initial status alert
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_mac.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "alert" && v["kind"] == "status" {
+                break;
+            }
+        }
+    }
+
+    // Seed an offline device (Windows PC) in device_sync_status via Tailscale discovery
+    let ts_json = json!({
+        "Self": {
+            "HostName": "vm-0-16-ubuntu",
+            "OS": "linux",
+            "TailscaleIPs": ["100.80.220.71"],
+            "Online": true
+        },
+        "Peer": {
+            "nodekey:win": {
+                "HostName": "aditya-windows-pc",
+                "OS": "windows",
+                "TailscaleIPs": ["100.80.220.20"],
+                "Online": false,
+                "LastSeen": "2026-12-06T14:00:00Z"
+            }
+        }
+    })
+    .to_string();
+    let peers = parse_tailscale_status_json(&ts_json).expect("parse tailscale json");
+    sync_tailscale_peers_into_db(&h.state, &peers);
+
+    // Trigger Sync All via owner-authenticated POST /api/devices/sync
+    let resp = http
+        .post(format!("{}/api/devices/sync", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+
+    let triggered: Vec<String> = serde_json::from_value(body["triggered"].clone()).unwrap();
+    let offline_queued: Vec<String> =
+        serde_json::from_value(body["offline_queued"].clone()).unwrap();
+    assert!(
+        triggered.contains(&"dev-mac-pro".to_string()),
+        "expected dev-mac-pro in triggered: {body}"
+    );
+    assert!(
+        offline_queued.iter().any(|id| id.contains("aditya-windows-pc")),
+        "expected offline Windows device in offline_queued: {body}"
+    );
+    let msg_text = body["message"].as_str().unwrap_or("");
+    assert!(msg_text.contains("MacBook Pro"));
+    assert!(msg_text.contains("aditya-windows-pc"));
+
+    // Connected Mac WS client must immediately receive { type: "sync_now", requested_at }
+    let mac_frame = tokio::time::timeout(Duration::from_secs(2), ws_mac.next())
+        .await
+        .expect("timed out waiting for sync_now")
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(mac_txt) = mac_frame else {
+        panic!("expected text frame");
+    };
+    let mac_json: Value = serde_json::from_str(&mac_txt).unwrap();
+    assert_eq!(mac_json["type"], "sync_now");
+    assert!(mac_json["requested_at"].as_str().is_some());
+    assert!(mac_json.get("target_device_id").is_none());
+
+    // Connect a second client (Android) and test targeted sync_now via Tailnet POST /api/plugin/devices/sync
+    let ws_android_url = format!(
+        "{}/sync/ws?device=Android%20S24&device_id=dev-android-s24&platform=android&since=0&token=companion-token-789",
+        h.tailnet_ws_url
+    );
+    let (mut ws_android, _) = tokio_tungstenite::connect_async(&ws_android_url)
+        .await
+        .unwrap();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_android.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "alert" && v["kind"] == "status" {
+                break;
+            }
+        }
+    }
+
+    let targeted_resp = http
+        .post(format!("{}/api/plugin/devices/sync", h.tailnet_url))
+        .bearer_auth("companion-token-789")
+        .json(&json!({ "device_id": "dev-android-s24" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(targeted_resp.status(), 200);
+    let targeted_body: Value = targeted_resp.json().await.unwrap();
+    assert_eq!(targeted_body["triggered"], json!(["dev-android-s24"]));
+    assert_eq!(targeted_body["offline_queued"], json!([]));
+
+    // Android receives targeted sync_now
+    let android_frame = tokio::time::timeout(Duration::from_secs(2), ws_android.next())
+        .await
+        .expect("timed out waiting for targeted sync_now on android")
+        .unwrap()
+        .unwrap();
+    let WsMsg::Text(android_txt) = android_frame else {
+        panic!("expected text frame");
+    };
+    let android_json: Value = serde_json::from_str(&android_txt).unwrap();
+    assert_eq!(android_json["type"], "sync_now");
+    assert_eq!(android_json["target_device_id"], "dev-android-s24");
+
+    // Mac must NOT receive Android's targeted sync_now
+    let mac_none = tokio::time::timeout(Duration::from_millis(120), ws_mac.next()).await;
+    assert!(
+        mac_none.is_err(),
+        "mac should not receive sync_now targeted at dev-android-s24"
+    );
+
+    // Offline Windows device connecting later must receive its queued sync_now frame!
+    let offline_win_id = offline_queued
+        .iter()
+        .find(|id| id.contains("aditya-windows-pc"))
+        .unwrap()
+        .clone();
+    let ws_win_url = format!(
+        "{}/sync/ws?device=aditya-windows-pc&device_id={}&platform=windows&since=0&token=companion-token-789",
+        h.tailnet_ws_url, offline_win_id
+    );
+    let (mut ws_win, _) = tokio_tungstenite::connect_async(&ws_win_url).await.unwrap();
+    let mut saw_queued_sync_now = false;
+    for _ in 0..10 {
+        let Ok(Some(Ok(WsMsg::Text(txt)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_win.next()).await
+        else {
+            break;
+        };
+        let v: Value = serde_json::from_str(&txt).unwrap();
+        if v["type"] == "sync_now" && v["target_device_id"] == offline_win_id {
+            saw_queued_sync_now = true;
+            break;
+        }
+    }
+    assert!(
+        saw_queued_sync_now,
+        "offline device should receive queued sync_now upon reconnecting"
+    );
+}

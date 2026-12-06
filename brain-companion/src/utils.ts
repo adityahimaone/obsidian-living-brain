@@ -80,9 +80,14 @@ export function isExcludedPath(
       return true;
     }
 
-    // Extra safety for vault-only folder names nested under legacy folders (e.g. "Notes/Keys/api.md")
+    // Extra safety for vault-only & system folder names nested under legacy folders (e.g. "Notes/Keys/api.md", "Notes/.obsidian/...")
     if (
-      (prefixNoSlash === "keys" || prefixNoSlash === "finance") &&
+      (prefixNoSlash === "keys" ||
+        prefixNoSlash === "finance" ||
+        prefixNoSlash === ".obsidian" ||
+        prefixNoSlash === ".stfolder" ||
+        prefixNoSlash === ".git" ||
+        prefixNoSlash === ".trash") &&
       segments.includes(prefixNoSlash)
     ) {
       return true;

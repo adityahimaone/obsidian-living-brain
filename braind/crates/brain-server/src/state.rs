@@ -52,6 +52,11 @@ pub enum WsBroadcastFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         fork_path: Option<String>,
     },
+    SyncNow {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+        requested_at: String,
+    },
 }
 
 pub struct PendingPasskeyRegistration {
@@ -84,6 +89,7 @@ pub struct AppState {
     pub agent_rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
     pub login_rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
     pub connected_ws_devices: Mutex<HashSet<String>>,
+    pub pending_sync_devices: Mutex<HashSet<String>>,
 }
 
 fn build_webauthn(config: &BrainConfig) -> Webauthn {
@@ -156,6 +162,7 @@ impl AppState {
             agent_rate_limits: Mutex::new(HashMap::new()),
             login_rate_limits: Mutex::new(HashMap::new()),
             connected_ws_devices: Mutex::new(HashSet::new()),
+            pending_sync_devices: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -244,6 +251,28 @@ impl AppState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn queue_offline_device_sync(&self, device_id: &str) {
+        if let Ok(mut guard) = self.pending_sync_devices.lock() {
+            guard.insert(device_id.to_string());
+        }
+    }
+
+    pub fn take_pending_device_sync(&self, device_id: &str) -> bool {
+        self.pending_sync_devices
+            .lock()
+            .map(|mut guard| guard.remove(device_id))
+            .unwrap_or(false)
+    }
+
+    pub fn broadcast_sync_now(&self, target_device_id: Option<String>) -> String {
+        let requested_at = Utc::now().to_rfc3339();
+        let _ = self.ws_tx.send(WsBroadcastFrame::SyncNow {
+            target_device_id,
+            requested_at: requested_at.clone(),
+        });
+        requested_at
     }
 
     pub fn emit_device_sync_updated(&self, device: &DeviceSyncStatus) {

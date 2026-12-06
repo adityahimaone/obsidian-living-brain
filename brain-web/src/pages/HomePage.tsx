@@ -4,7 +4,7 @@ import { brainApi } from '@/lib/api';
 import { colorForDomain, formatRelativeTime, maturityLabel } from '@/lib/format';
 import { Link, useRouter } from '@/lib/router';
 import type { CanvasSummary, NoteSummary, StudioActivityResponse } from '@/types/brain';
-import { DitherAtmosphere, DitherSkeleton } from '@/components/DitherSurface';
+import { DitherSkeleton } from '@/components/DitherSurface';
 import { DeviceSyncPanel } from '@/components/DeviceSyncPanel';
 import { UiButton, UiField, UiFieldLabel, UiInput } from '@/components/ui';
 import {
@@ -104,7 +104,6 @@ export function HomePage() {
   return (
     <div className="page-wrap">
       <header className="dashboard-hero">
-        <DitherAtmosphere variant="hero" />
         <div className="dashboard-hero-inner">
           <div>
             <div className="eyebrow">Owner Control Plane · Private Vault Locked &amp; Verified</div>

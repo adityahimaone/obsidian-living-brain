@@ -999,5 +999,131 @@ describe("ADR-0014 Device Identity, Platform Detection, Live Progress Telemetry 
       is_ws_connected: true,
     });
   });
+
+  it("includes all required vault-only and system entries in DEFAULT_EXCLUDED_PREFIXES", () => {
+    for (const required of [
+      "Keys/",
+      "Notes/Keys/",
+      "Finance/",
+      "Notes/Finance/",
+      ".obsidian/",
+      ".trash/",
+      ".git/",
+      ".stfolder/",
+      ".evomem.db",
+    ]) {
+      expect(DEFAULT_EXCLUDED_PREFIXES).toContain(required);
+    }
+    expect(isExcludedPath("Notes/Keys/secret.md")).toBe(true);
+    expect(isExcludedPath("Notes/Finance/ledger.md")).toBe(true);
+    expect(isExcludedPath(".stfolder/syncthing")).toBe(true);
+    expect(isExcludedPath("Notes/.stfolder/marker")).toBe(true);
+    expect(isExcludedPath(".evomem.db")).toBe(true);
+  });
+
+  it("triggers immediate bidirectional syncNow on incoming sync_now WS frame when broadcast or targeting this device", async () => {
+    let remotePullSeq = 0;
+    const remoteNote = "# Pulled on sync_now\nRemote change from VPS.\n";
+    const remoteSha = await sha256Hex(remoteNote);
+
+    const h = makeHarness({
+      platform: "macos",
+      settings: {
+        deviceId: "mac-pro-device-id",
+        deviceName: "Aditya's MacBook Pro",
+      },
+    });
+
+    // Customize transport to return a new remote change when sync_now fires
+    h.transport.mockImplementation(async (req: HttpRequestOptions): Promise<HttpResponse> => {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/health") {
+        const body = { status: "ok", sync_seq: remotePullSeq, triage_count: 0, proposal_count: 0, conflict_count: 0 };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      if (url.pathname === "/sync/changes") {
+        const since = Number(url.searchParams.get("since") ?? "0");
+        const changes =
+          remotePullSeq > since
+            ? [
+                {
+                  seq: remotePullSeq,
+                  op: "upsert" as const,
+                  rel_path: "10-Work/remote-trigger.md",
+                  content_sha256: remoteSha,
+                  content: remoteNote,
+                  actor: "web",
+                },
+              ]
+            : [];
+        const body = { latest_seq: remotePullSeq, changes };
+        return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      return { status: 404, text: "not found", json: null };
+    });
+
+    await h.engine.start();
+    const sock = h.sockets[0];
+    sock.readyState = 1; // Open socket
+
+    // Stage a dirty local file (unsynced) and a new remote change
+    await h.vault.write("00-Inbox/local-dirty.md", "# Local Dirty Note\nCreated offline.\n");
+    remotePullSeq = 15;
+
+    // 1) Targeted at a DIFFERENT device -> must be ignored (no pull, no push)
+    const callsBeforeIgnored = h.transport.mock.calls.length;
+    const sentBeforeIgnored = sock.sentFrames().length;
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "sync_now",
+        target_device_id: "some-other-device-id",
+        requested_at: "2026-12-06T15:50:00Z",
+      })
+    );
+    expect(h.transport.mock.calls.length).toBe(callsBeforeIgnored);
+    expect(sock.sentFrames().length).toBe(sentBeforeIgnored);
+    expect(await h.vault.exists("10-Work/remote-trigger.md")).toBe(false);
+
+    // 2) Targeted at THIS device -> triggers syncNow (pulls remote + pushes dirty local + emits status frames)
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "sync_now",
+        target_device_id: "mac-pro-device-id",
+        requested_at: "2026-12-06T15:50:01Z",
+      })
+    );
+
+    expect(await h.vault.read("10-Work/remote-trigger.md")).toBe(remoteNote);
+    expect(h.engine.getLastSyncSeq()).toBe(15);
+
+    const framesAfterTargeted = sock.sentFrames().slice(sentBeforeIgnored);
+    expect(
+      framesAfterTargeted.some(
+        (f) => f.type === "push" && f.rel_path === "00-Inbox/local-dirty.md"
+      )
+    ).toBe(true);
+    expect(
+      framesAfterTargeted.some(
+        (f) => f.type === "status" && f.device_id === "mac-pro-device-id" && f.state === "syncing"
+      )
+    ).toBe(true);
+    expect(
+      framesAfterTargeted.some(
+        (f) => f.type === "status" && f.device_id === "mac-pro-device-id" && f.state === "synced"
+      )
+    ).toBe(true);
+
+    // 3) Broadcast sync_now (no target_device_id) -> also triggers syncNow
+    const callsBeforeBroadcast = h.transport.mock.calls.length;
+    await h.engine.handleServerMessage(
+      JSON.stringify({
+        type: "sync_now",
+        requested_at: "2026-12-06T15:50:02Z",
+      })
+    );
+    expect(h.transport.mock.calls.length).toBeGreaterThan(callsBeforeBroadcast);
+
+    h.engine.stop();
+  });
 });
 

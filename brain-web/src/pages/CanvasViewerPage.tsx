@@ -11,7 +11,7 @@ import type {
   JsonCanvasNode,
   JsonCanvasSide,
 } from '@/types/brain';
-import { DitherBackdrop, DitherSkeleton } from '@/components/DitherSurface';
+import { DitherSkeleton } from '@/components/DitherSurface';
 import { UiButton, UiTooltip } from '@/components/ui';
 import { IconFile, IconMaximize, IconMinus, IconPlus } from '@/components/Icons';
 
@@ -343,8 +343,6 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
           panRef.current = null;
         }}
       >
-        <DitherBackdrop level={0.07} cell={4} />
-
         {loading && !doc ? (
           <div className="empty-state" style={{ position: 'relative', zIndex: 2, maxWidth: 340, margin: '48px auto' }}>
             <DitherSkeleton height={14} width="65%" />

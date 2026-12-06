@@ -27,10 +27,14 @@ export interface PersistedPluginData {
 
 export const DEFAULT_EXCLUDED_PREFIXES = [
   "Keys/",
+  "Notes/Keys/",
   "Finance/",
+  "Notes/Finance/",
   ".obsidian/",
   ".trash/",
   ".git/",
+  ".stfolder/",
+  ".evomem.db",
 ];
 
 export const DEFAULT_SETTINGS: BrainCompanionSettings = {
@@ -165,6 +169,11 @@ export type ServerWsFrame =
       fork_path?: string | null;
     }
   | {
+      type: "sync_now";
+      target_device_id?: string | null;
+      requested_at?: string;
+    }
+  | {
       type: "pong";
     }
   | {
@@ -271,4 +280,11 @@ export interface DevicesSyncResponse {
   head_seq: number;
   total_files: number;
   devices: DeviceSyncStatus[];
+}
+
+export interface TriggerDeviceSyncResponse {
+  triggered: string[];
+  offline_queued: string[];
+  requested_at?: string;
+  message: string;
 }

@@ -1,11 +1,12 @@
 import type { CSSProperties } from 'react';
 import { DitherShader, ditherMaskStyle } from '@/lib/dither';
-import type { DitherColor, DitherMatrix, DitherPalette } from '@/lib/dither';
+import type { DitherColor, DitherPalette } from '@/lib/dither';
 import { cn } from '@/lib/utils';
 
 /**
  * Editorial atmospheric field: radial-anchored warm noise contour
  * driven by Bayer 8x8 ordered dithering with slow organic drift.
+ * Used exclusively on the Lock Screen atmospheric backdrop.
  */
 const ATMOSPHERE_FIELD = `
 float field(vec2 uv, vec2 res, float t) {
@@ -22,13 +23,13 @@ float field(vec2 uv, vec2 res, float t) {
 `;
 
 export interface DitherAtmosphereProps {
-  variant?: 'lock' | 'hero';
+  variant?: 'lock';
   className?: string;
   style?: CSSProperties;
 }
 
 /**
- * Animated WebGL ordered-dither surface for the Lock Screen and Owner Dashboard Hero.
+ * Animated WebGL ordered-dither surface reserved strictly for the Lock Screen backdrop.
  * Automatically updates live on light/dark theme switch via --dither-paper / --dither-accent / --dither-muted,
  * pauses offscreen via IntersectionObserver, and freezes to a crisp still frame under prefers-reduced-motion.
  */
@@ -37,77 +38,32 @@ export function DitherAtmosphere({
   className,
   style,
 }: DitherAtmosphereProps) {
-  const isLock = variant === 'lock';
-  const palette: DitherPalette = isLock
-    ? ['--dither-paper', '--dither-muted', '--dither-accent']
-    : ['--dither-paper', '--dither-muted', '--dither-accent'];
-
-  const fallbackGradient = isLock
-    ? 'radial-gradient(ellipse 80% 70% at 50% 35%, color-mix(in srgb, var(--accent) 14%, var(--bg)) 0%, var(--bg) 72%)'
-    : 'linear-gradient(125deg, color-mix(in srgb, var(--accent) 10%, var(--surface)) 0%, var(--surface) 64%)';
+  const palette: DitherPalette = ['--dither-paper', '--dither-muted', '--dither-accent'];
 
   return (
     <DitherShader
       field={ATMOSPHERE_FIELD}
       matrix="bayer8"
-      cell={isLock ? 3 : 3}
+      cell={3}
       fps={24}
       levels={3}
-      stillTime={isLock ? 1.8 : 2.6}
+      stillTime={1.8}
       palette={palette}
-      uniforms={
-        isLock
-          ? {
-              anchor: [0.5, 0.32],
-              scale: 1.45,
-              falloff: 1.55,
-              baseTone: 0.04,
-              peakTone: 0.44,
-            }
-          : {
-              anchor: [0.88, 0.25],
-              scale: 1.9,
-              falloff: 1.75,
-              baseTone: 0.02,
-              peakTone: 0.36,
-            }
-      }
+      uniforms={{
+        anchor: [0.5, 0.32],
+        scale: 1.45,
+        falloff: 1.55,
+        baseTone: 0.04,
+        peakTone: 0.44,
+      }}
       className={cn('dither-atmosphere', `dither-atmosphere-${variant}`, className)}
       style={style}
       fallback={
         <div
           className="dither-shader-fallback-fill"
-          style={{ background: fallbackGradient }}
+          style={{ background: 'var(--bg)' }}
         />
       }
-    />
-  );
-}
-
-/**
- * Subtle low-contrast static ordered-dither backdrop for Graph View & JSON Canvas empty canvas areas.
- * Zero WebGL overhead — pure SVG data-URI mask over theme tokens.
- */
-export function DitherBackdrop({
-  level = 0.08,
-  cell = 4,
-  matrix = 'bayer8',
-  className,
-}: {
-  level?: number;
-  cell?: number;
-  matrix?: DitherMatrix;
-  className?: string;
-}) {
-  return (
-    <div
-      aria-hidden="true"
-      className={cn('dither-backdrop', className)}
-      style={{
-        backgroundColor: 'var(--dither-ink)',
-        opacity: 0.14,
-        ...ditherMaskStyle(level, { matrix, cell }),
-      }}
     />
   );
 }
@@ -179,7 +135,7 @@ export function DitherProgressBar({
 }
 
 /**
- * Ordered-dither loading skeleton — replaces flat gray boxes with crisp Bayer-textured placeholders.
+ * Clean solid loading skeleton placeholder (no dot/pattern texture).
  */
 export function DitherSkeleton({
   height = 16,
@@ -201,14 +157,6 @@ export function DitherSkeleton({
         width,
         borderRadius: radius,
       }}
-    >
-      <div
-        className="dither-skeleton-dots"
-        style={{
-          backgroundColor: 'var(--dither-ink)',
-          ...ditherMaskStyle(0.22, { matrix: 'bayer8', cell: 3 }),
-        }}
-      />
-    </div>
+    />
   );
 }
