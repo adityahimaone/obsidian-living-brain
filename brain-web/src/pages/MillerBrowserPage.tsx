@@ -15,8 +15,8 @@ import {
   makeFolderTarget,
   type FolderContextTarget,
 } from '@/components/FolderContextMenu';
-import { DitherSkeleton } from '@/components/DitherSurface';
-import { UiButton, UiTooltip } from '@/components/ui';
+import { MillerColumnsSkeleton, ShimmerBlock } from '@/components/Skeletons';
+import { UiButton, UiSelect, UiTooltip, type UiSelectOption } from '@/components/ui';
 import {
   IconArrowLeft,
   IconArrowRight,
@@ -40,6 +40,14 @@ import {
 } from '@/components/Icons';
 
 type ColumnSort = 'name-asc' | 'name-desc' | 'updated' | 'words' | 'backlinks';
+
+const MILLER_SORT_OPTIONS: ReadonlyArray<UiSelectOption<ColumnSort>> = [
+  { value: 'name-asc', label: 'Name ↑' },
+  { value: 'name-desc', label: 'Name ↓' },
+  { value: 'updated', label: 'Updated' },
+  { value: 'words', label: 'Words' },
+  { value: 'backlinks', label: 'Links' },
+];
 
 type ColumnEntry =
   | { kind: 'folder'; key: string; folder: FolderNode }
@@ -111,9 +119,13 @@ export default function MillerBrowserPage() {
     auth,
     folders,
     foldersLoading,
+    recentNotes,
     trashCount,
+    setTrashCount,
+    optimisticRemove,
     dataVersion,
     pushToast,
+    dismissToast,
     bumpDataVersion,
     refreshTrashCount,
   } = useBrain();
@@ -133,8 +145,8 @@ export default function MillerBrowserPage() {
   ]);
   const [historyIdx, setHistoryIdx] = useState<number>(0);
 
-  // Recents strip in Column 1
-  const [recents, setRecents] = useState<NoteSummary[]>([]);
+  // Recents strip in Column 1 (synced with BrainContext for 0 ms optimistic pruning)
+  const recents = recentNotes.slice(0, 8);
 
   // Live preview of selected note
   const [previewNote, setPreviewNote] = useState<NoteDetail | null>(null);
@@ -145,7 +157,6 @@ export default function MillerBrowserPage() {
   const [renameTarget, setRenameTarget] = useState<FolderFileItem | null>(null);
   const [moveTarget, setMoveTarget] = useState<FolderFileItem | null>(null);
   const [trashTarget, setTrashTarget] = useState<FolderFileItem | null>(null);
-  const [trashBusy, setTrashBusy] = useState(false);
   const [folderMenuTarget, setFolderMenuTarget] = useState<FolderContextTarget | null>(null);
 
   const openFolderContextMenu = (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => {
@@ -160,21 +171,6 @@ export default function MillerBrowserPage() {
   useEffect(() => {
     document.title = 'Miller Columns Explorer — Living Brain';
   }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    brainApi
-      .listRecentNotes(8)
-      .then((list) => {
-        if (!cancelled) setRecents(list);
-      })
-      .catch(() => {
-        // ignore
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [dataVersion]);
 
   useEffect(() => {
     if (!selectedFile || selectedFile.kind !== 'note') {
@@ -409,57 +405,74 @@ export default function MillerBrowserPage() {
 
   const currentFolderPath = folderTrail[folderTrail.length - 1] ?? '';
 
-  const handleTrashSelected = async () => {
-    if (!trashTarget || trashBusy) return;
-    setTrashBusy(true);
-    try {
-      const res = await brainApi.trashNote(trashTarget.slug, 'manual');
-      const trashId = res.trashed_item?.id;
-      const itemTitle = trashTarget.title;
-      setTrashTarget(null);
-      if (selectedFile?.rel_path === trashTarget.rel_path) {
-        setSelectedFile(null);
-        setPreviewNote(null);
-      }
-      bumpDataVersion();
-      void refreshTrashCount();
-      pushToast({
-        kind: 'info',
-        title: 'Moved to Trash',
-        detail: `${itemTitle} (recoverable for 30 days).`,
-        action: trashId
-          ? {
-              label: 'Undo',
-              onClick: async () => {
-                try {
-                  const restored = await brainApi.restoreTrashedItem(trashId);
-                  bumpDataVersion();
-                  void refreshTrashCount();
-                  pushToast({
-                    kind: 'success',
-                    title: 'Restored from Trash',
-                    detail: restored.restored_rel_path || itemTitle,
-                  });
-                } catch (err) {
-                  pushToast({
-                    kind: 'error',
-                    title: 'Restore failed',
-                    detail: err instanceof Error ? err.message : 'Unable to restore note',
-                  });
-                }
-              },
-            }
-          : undefined,
-      });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Trash failed',
-        detail: err instanceof Error ? err.message : 'Unable to trash note',
-      });
-    } finally {
-      setTrashBusy(false);
+  const handleTrashSelected = () => {
+    if (!trashTarget) return;
+    const target = trashTarget;
+    const itemTitle = target.title;
+    const wasSelected = selectedFile?.rel_path === target.rel_path;
+    const prevPreview = previewNote;
+
+    // 0 ms optimistic delete: dismiss dialog, prune BrainContext & preview immediately
+    setTrashTarget(null);
+    if (wasSelected) {
+      setSelectedFile(null);
+      setPreviewNote(null);
     }
+    const rollback = optimisticRemove({ paths: [target.rel_path] });
+
+    const trashPromise = brainApi.trashNote(target.slug, 'manual');
+    const toastId = pushToast({
+      kind: 'info',
+      title: 'Moved to Trash',
+      detail: `${itemTitle} (recoverable for 30 days).`,
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await trashPromise;
+            const trashId = res.trashed_item?.id;
+            if (!trashId) return;
+            const restored = await brainApi.restoreTrashedItem(trashId);
+            if (typeof restored.trash_count === 'number') {
+              setTrashCount(restored.trash_count);
+            }
+            bumpDataVersion();
+            void refreshTrashCount();
+            pushToast({
+              kind: 'success',
+              title: 'Restored from Trash',
+              detail: restored.restored_rel_path || itemTitle,
+            });
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Restore failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore note',
+            });
+          }
+        },
+      },
+    });
+
+    void trashPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+      })
+      .catch((err) => {
+        rollback();
+        if (wasSelected) {
+          setSelectedFile(target);
+          setPreviewNote(prevPreview);
+        }
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: 'Trash failed',
+          detail: err instanceof Error ? err.message : 'Unable to trash note — restored.',
+        });
+      });
   };
 
   const quickAccessFolders = useMemo(() => {
@@ -567,11 +580,7 @@ export default function MillerBrowserPage() {
         aria-label="Miller Columns Browser"
       >
         {foldersLoading && !folders ? (
-          <div className="miller-col" style={{ padding: 16 }}>
-            <DitherSkeleton height={14} width="60%" />
-            <DitherSkeleton height={12} width="84%" />
-            <DitherSkeleton height={12} width="72%" />
-          </div>
+          <MillerColumnsSkeleton columns={3} />
         ) : (
           <>
             {columns.map((col, colIndex) => {
@@ -592,23 +601,20 @@ export default function MillerBrowserPage() {
                       </span>
                       <span className="miller-col-count mono tabular">{col.entries.length}</span>
                     </div>
-                    <select
+                    <UiSelect<ColumnSort>
+                      size="sm"
                       className="miller-col-sort"
                       value={col.sort}
                       aria-label={`Sort ${col.title}`}
-                      onChange={(e) =>
+                      align="end"
+                      options={MILLER_SORT_OPTIONS}
+                      onValueChange={(nextSort) =>
                         setColSorts((prev) => ({
                           ...prev,
-                          [col.id]: e.target.value as ColumnSort,
+                          [col.id]: nextSort,
                         }))
                       }
-                    >
-                      <option value="name-asc">Name ↑</option>
-                      <option value="name-desc">Name ↓</option>
-                      <option value="updated">Updated</option>
-                      <option value="words">Words</option>
-                      <option value="backlinks">Links</option>
-                    </select>
+                    />
                   </div>
 
                   <div className="miller-col-scroll">
@@ -920,10 +926,10 @@ export default function MillerBrowserPage() {
                     </div>
                   ) : previewLoading ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <DitherSkeleton height={16} width="55%" />
-                      <DitherSkeleton height={12} width="92%" />
-                      <DitherSkeleton height={12} width="84%" />
-                      <DitherSkeleton height={12} width="76%" />
+                      <ShimmerBlock height={16} width="55%" />
+                      <ShimmerBlock height={12} width="92%" />
+                      <ShimmerBlock height={12} width="84%" />
+                      <ShimmerBlock height={12} width="76%" />
                     </div>
                   ) : previewNote?.rendered_html ? (
                     <div
@@ -1036,7 +1042,6 @@ export default function MillerBrowserPage() {
               title={trashTarget.title}
               relPath={trashTarget.rel_path}
               backlinkCount={trashTarget.backlink_count ?? 0}
-              busy={trashBusy}
               onConfirm={handleTrashSelected}
             />
           )}

@@ -1848,6 +1848,7 @@ async fn folder_trash_rename_and_static_brand_asset_mimes() {
     assert_eq!(trash_body["ok"], true);
     assert_eq!(trash_body["folder_path"], "MovedFolder");
     assert_eq!(trash_body["trashed_count"], 3);
+    assert_eq!(trash_body["trash_count"], 3);
     assert_eq!(trash_body["removed_empty_dirs"], 2);
     let trashed_items = trash_body["trashed_items"].as_array().unwrap();
     assert_eq!(trashed_items.len(), 3);
@@ -1863,17 +1864,30 @@ async fn folder_trash_rename_and_static_brand_asset_mimes() {
     }
     assert_eq!(ws_deletes, 3);
 
-    let mut sse_deleted = 0usize;
-    let mut sse_tree_mut_del = false;
+    let mut sse_individual_deleted = 0usize;
+    let mut sse_batch_deleted = Vec::new();
     while let Ok(ev) = sse_rx.try_recv() {
         if ev.event_type == "note_deleted" {
-            sse_deleted += 1;
-        } else if ev.event_type == "KnowledgeTreeMutated" {
-            sse_tree_mut_del = true;
+            sse_individual_deleted += 1;
+        } else if ev.event_type == "vault_batch_deleted" {
+            sse_batch_deleted.push(ev);
         }
     }
-    assert_eq!(sse_deleted, 3);
-    assert!(sse_tree_mut_del);
+    assert_eq!(
+        sse_individual_deleted, 0,
+        "folder trash must NOT emit N individual note_deleted SSE events"
+    );
+    assert_eq!(sse_batch_deleted.len(), 1);
+    assert_eq!(sse_batch_deleted[0].payload["folder_path"], "MovedFolder");
+    assert_eq!(sse_batch_deleted[0].payload["trashed_count"], 3);
+    assert_eq!(sse_batch_deleted[0].payload["trash_count"], 3);
+    assert_eq!(
+        sse_batch_deleted[0].payload["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     // Folder must be gone from /api/folders and notes gone from /api/notes
     let folders_after: Value = client
@@ -1942,6 +1956,208 @@ async fn folder_trash_rename_and_static_brand_asset_mimes() {
             .iter()
             .any(|f| f["name"] == "MovedFolder")
     );
+}
+
+#[tokio::test]
+async fn batched_folder_trash_single_sse_and_bulk_restore_endpoint() {
+    let h = spawn_harness().await;
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated POST /api/studio/trash/bulk-restore MUST return strict 404 stealth
+    let unauth = client
+        .post(format!("{}/api/studio/trash/bulk-restore", h.public_url))
+        .json(&json!({ "ids": ["fake-id"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 404);
+
+    // Owner login
+    let login = client
+        .post(format!("{}/api/auth/dev-login", h.public_url))
+        .json(&json!({ "token": "test-owner-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2. Seed nested folder with 12 .md notes + 2 .canvas files = 14 files
+    fs::create_dir_all(h.vault_dir.join("BatchFolder/Nested")).unwrap();
+    for i in 0..12 {
+        let rel = if i < 6 {
+            format!("BatchFolder/note-{i:02}.md")
+        } else {
+            format!("BatchFolder/Nested/note-{i:02}.md")
+        };
+        fs::write(
+            h.vault_dir.join(&rel),
+            format!("# Batch Note {i:02}\n\nContent for batched SSE test.\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        h.vault_dir.join("BatchFolder/map-a.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        h.vault_dir.join("BatchFolder/Nested/map-b.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+    h.state.store.reindex_vault().unwrap();
+
+    // Open a real HTTP SSE connection to `/api/events` to verify wire-level `event: vault_batch_deleted`
+    let mut sse_resp = client
+        .get(format!("{}/api/events", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let mut internal_sse_rx = h.state.events_tx.subscribe();
+    let mut ws_rx = h.state.ws_tx.subscribe();
+
+    // 3. Trash entire folder -> 1 single `vault_batch_deleted` SSE event, 0 `note_deleted`, 14 WS deletes
+    let trash_res = client
+        .post(format!("{}/api/folders/trash", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "path": "BatchFolder" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trash_res.status(), 200);
+    let trash_body: Value = trash_res.json().await.unwrap();
+    assert_eq!(trash_body["ok"], true);
+    assert_eq!(trash_body["folder_path"], "BatchFolder");
+    assert_eq!(trash_body["trashed_count"], 14);
+    assert_eq!(trash_body["trash_count"], 14);
+    let trashed_items = trash_body["trashed_items"].as_array().unwrap();
+    assert_eq!(trashed_items.len(), 14);
+    assert!(!h.vault_dir.join("BatchFolder").exists());
+
+    // Read the wire SSE frame from `/api/events`
+    let sse_chunk = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buf = String::new();
+        while let Ok(Some(bytes)) = sse_resp.chunk().await {
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            if buf.contains("event: vault_batch_deleted") && buf.contains("\n\n") {
+                return buf;
+            }
+        }
+        buf
+    })
+    .await
+    .expect("timed out waiting for vault_batch_deleted SSE event");
+    assert!(sse_chunk.contains("event: vault_batch_deleted"));
+    assert!(
+        !sse_chunk.contains("event: note_deleted"),
+        "wire SSE must not emit per-file note_deleted events"
+    );
+    let data_line = sse_chunk
+        .lines()
+        .find(|l| l.starts_with("data: "))
+        .expect("SSE data line")
+        .strip_prefix("data: ")
+        .unwrap();
+    let sse_json: Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(sse_json["type"], "vault_batch_deleted");
+    assert_eq!(sse_json["folder_path"], "BatchFolder");
+    assert_eq!(sse_json["trashed_count"], 14);
+    assert_eq!(sse_json["trash_count"], 14);
+    assert_eq!(sse_json["paths"].as_array().unwrap().len(), 14);
+    assert!(sse_json["timestamp"].as_str().is_some());
+
+    // Confirm broadcast channel had strictly 1 vault_batch_deleted and 0 note_deleted
+    let mut batch_events = 0usize;
+    let mut single_events = 0usize;
+    while let Ok(ev) = internal_sse_rx.try_recv() {
+        if ev.event_type == "vault_batch_deleted" {
+            batch_events += 1;
+        } else if ev.event_type == "note_deleted" {
+            single_events += 1;
+        }
+    }
+    assert_eq!(batch_events, 1);
+    assert_eq!(single_events, 0);
+
+    let mut ws_deletes = 0usize;
+    while let Ok(frame) = ws_rx.try_recv() {
+        if let brain_server::state::WsBroadcastFrame::Delta { op, .. } = frame
+            && op == "delete"
+        {
+            ws_deletes += 1;
+        }
+    }
+    assert_eq!(ws_deletes, 14);
+
+    // 4. POST /api/studio/trash/bulk-restore restores all 14 items cleanly
+    let ids: Vec<String> = trashed_items
+        .iter()
+        .map(|it| it["id"].as_str().unwrap().to_string())
+        .collect();
+    let restore_res = client
+        .post(format!("{}/api/studio/trash/bulk-restore", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "ids": ids }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_res.status(), 200);
+    let restore_body: Value = restore_res.json().await.unwrap();
+    assert_eq!(restore_body["ok"], true);
+    assert_eq!(restore_body["restored_count"], 14);
+    assert_eq!(restore_body["restored_paths"].as_array().unwrap().len(), 14);
+    assert!(restore_body["failed"].as_array().unwrap().is_empty());
+    assert_eq!(restore_body["trash_count"], 0);
+
+    assert!(h.vault_dir.join("BatchFolder/note-00.md").exists());
+    assert!(h.vault_dir.join("BatchFolder/Nested/note-11.md").exists());
+    assert!(h.vault_dir.join("BatchFolder/map-a.canvas").exists());
+    assert!(h.vault_dir.join("BatchFolder/Nested/map-b.canvas").exists());
+
+    // 5. POST /api/notes/bulk-trash returns trash_count and emits strictly 1 vault_batch_deleted (folder_path: null)
+    while internal_sse_rx.try_recv().is_ok() {}
+    let bulk_res = client
+        .post(format!("{}/api/notes/bulk-trash", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({
+            "paths": ["BatchFolder/note-00.md", "BatchFolder/note-01.md"],
+            "reason": "bulk_test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bulk_res.status(), 200);
+    let bulk_body: Value = bulk_res.json().await.unwrap();
+    assert_eq!(bulk_body["ok"], true);
+    assert_eq!(bulk_body["trashed_count"], 2);
+    assert_eq!(bulk_body["trash_count"], 2);
+
+    let mut bulk_sse_batch = 0usize;
+    let mut bulk_sse_single = 0usize;
+    while let Ok(ev) = internal_sse_rx.try_recv() {
+        if ev.event_type == "vault_batch_deleted" {
+            bulk_sse_batch += 1;
+            assert!(ev.payload["folder_path"].is_null());
+            assert_eq!(ev.payload["trashed_count"], 2);
+            assert_eq!(ev.payload["trash_count"], 2);
+        } else if ev.event_type == "note_deleted" {
+            bulk_sse_single += 1;
+        }
+    }
+    assert_eq!(bulk_sse_batch, 1);
+    assert_eq!(bulk_sse_single, 0);
 }
 
 

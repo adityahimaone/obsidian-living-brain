@@ -147,6 +147,10 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
             post(web::api::studio_post_trash_empty),
         )
         .route(
+            "/api/studio/trash/bulk-restore",
+            post(web::api::studio_post_trash_bulk_restore),
+        )
+        .route(
             "/api/studio/trash/{id}",
             delete(web::api::studio_delete_trash_item),
         )

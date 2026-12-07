@@ -3,7 +3,11 @@ import { Link, useRouter } from '@/lib/router';
 import { AppShell } from '@/components/AppShell';
 import { CommandPalette } from '@/components/CommandPalette';
 import { SecurityModal } from '@/components/SecurityModal';
-import { DitherSkeleton } from '@/components/DitherSurface';
+import {
+  MillerColumnsSkeleton,
+  StageCanvasLoader,
+  StudioListSkeleton,
+} from '@/components/Skeletons';
 import { HomePage } from '@/pages/HomePage';
 import { NotePage } from '@/pages/NotePage';
 
@@ -16,16 +20,19 @@ const StudioAgentsPage = lazy(() => import('@/pages/StudioAgentsPage'));
 const StudioConflictsPage = lazy(() => import('@/pages/StudioConflictsPage'));
 const StudioHygienePage = lazy(() => import('@/pages/StudioHygienePage'));
 
-function RouteLoading({ label }: { label: string }) {
+function StageSuspenseFallback({
+  variant,
+  label,
+  subtitle,
+}: {
+  variant: 'tree' | 'graph' | 'canvas';
+  label: string;
+  subtitle: string;
+}) {
   return (
-    <div className="page-wrap">
-      <div className="panel" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="mono" style={{ fontSize: 12, color: 'var(--ink-3)' }}>
-          Loading {label}...
-        </div>
-        <DitherSkeleton height={18} width="42%" />
-        <DitherSkeleton height={12} width="84%" />
-        <DitherSkeleton height={12} width="68%" />
+    <div className="stage-page">
+      <div className="stage-canvas-wrap">
+        <StageCanvasLoader variant={variant} label={label} subtitle={subtitle} />
       </div>
     </div>
   );
@@ -41,49 +48,81 @@ function ActiveRoute() {
       return <NotePage slug={route.slug} />;
     case 'browse':
       return (
-        <Suspense fallback={<RouteLoading label="Miller Columns Explorer" />}>
+        <Suspense
+          fallback={
+            <div className="stage-page miller-page">
+              <div className="miller-track">
+                <MillerColumnsSkeleton columns={3} />
+              </div>
+            </div>
+          }
+        >
           <MillerBrowserPage />
         </Suspense>
       );
     case 'tree':
       return (
-        <Suspense fallback={<RouteLoading label="D3 Knowledge Tree" />}>
+        <Suspense
+          fallback={
+            <StageSuspenseFallback
+              variant="tree"
+              label="Loading Knowledge Tree…"
+              subtitle="Preparing D3 hierarchy layout"
+            />
+          }
+        >
           <TreeExplorerPage />
         </Suspense>
       );
     case 'graph':
       return (
-        <Suspense fallback={<RouteLoading label="Graph View" />}>
+        <Suspense
+          fallback={
+            <StageSuspenseFallback
+              variant="graph"
+              label="Loading Global Graph…"
+              subtitle="Initializing 60 FPS force simulation"
+            />
+          }
+        >
           <GraphPage />
         </Suspense>
       );
     case 'canvas':
       return (
-        <Suspense fallback={<RouteLoading label="JSON Canvas 1.0 Viewer" />}>
+        <Suspense
+          fallback={
+            <StageSuspenseFallback
+              variant="canvas"
+              label="Loading Canvas Viewer…"
+              subtitle="Parsing JSON Canvas 1.0 graph"
+            />
+          }
+        >
           <CanvasViewerPage slug={route.slug} />
         </Suspense>
       );
     case 'studio-triage':
       return (
-        <Suspense fallback={<RouteLoading label="Jev Triage Console" />}>
+        <Suspense fallback={<StudioListSkeleton withHeader rows={5} />}>
           <StudioTriagePage />
         </Suspense>
       );
     case 'studio-agents':
       return (
-        <Suspense fallback={<RouteLoading label="Agent Memory Inspector" />}>
+        <Suspense fallback={<StudioListSkeleton withHeader rows={5} />}>
           <StudioAgentsPage />
         </Suspense>
       );
     case 'studio-conflicts':
       return (
-        <Suspense fallback={<RouteLoading label="Conflict Fork Resolver" />}>
+        <Suspense fallback={<StudioListSkeleton withHeader rows={4} />}>
           <StudioConflictsPage />
         </Suspense>
       );
     case 'studio-hygiene':
       return (
-        <Suspense fallback={<RouteLoading label="Vault Hygiene & Trash Scanner" />}>
+        <Suspense fallback={<StudioListSkeleton withHeader rows={6} />}>
           <StudioHygienePage />
         </Suspense>
       );

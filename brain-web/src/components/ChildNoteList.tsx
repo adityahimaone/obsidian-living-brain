@@ -7,7 +7,6 @@ import type {
   FolderFileItem,
   FolderNode,
   KnowledgeTreeNode,
-  NoteSummary,
   TreeNoteItem,
 } from '@/types/brain';
 import {
@@ -16,7 +15,14 @@ import {
   RenameNoteDialog,
   TrashNoteDialog,
 } from './NoteActionModals';
-import { UiButton, UiTooltip } from '@/components/ui';
+import { ChildListSkeleton } from './Skeletons';
+import {
+  UiButton,
+  UiCheckbox,
+  UiSelect,
+  UiTooltip,
+  type UiSelectOption,
+} from '@/components/ui';
 import {
   IconCanvas,
   IconChevronRight,
@@ -27,7 +33,6 @@ import {
   IconFolderMove,
   IconGlobe,
   IconListChecks,
-  IconLoader,
   IconLock,
   IconPlus,
   IconRename,
@@ -43,6 +48,14 @@ export type ChildPaneSelection =
   | { kind: 'vault-root' };
 
 export type ChildSortMode = 'name-asc' | 'name-desc' | 'updated' | 'words' | 'backlinks';
+
+const CHILD_SORT_OPTIONS: ReadonlyArray<UiSelectOption<ChildSortMode>> = [
+  { value: 'updated', label: 'Updated' },
+  { value: 'name-asc', label: 'Name ↑' },
+  { value: 'name-desc', label: 'Name ↓' },
+  { value: 'words', label: 'Words' },
+  { value: 'backlinks', label: 'Backlinks' },
+];
 
 interface ChildRowItem {
   key: string;
@@ -153,8 +166,20 @@ export function ChildNoteList({
   onClose: () => void;
   onOpenFolderMenu?: (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => void;
 }) {
-  const { auth, tree, folders, dataVersion, pushToast, bumpDataVersion, refreshTrashCount } =
-    useBrain();
+  const {
+    auth,
+    tree,
+    folders,
+    recentNotes,
+    recentNotesLoading,
+    refreshRecentNotes,
+    pushToast,
+    dismissToast,
+    bumpDataVersion,
+    refreshTrashCount,
+    setTrashCount,
+    optimisticRemove,
+  } = useBrain();
   const { route, navigate } = useRouter();
 
   const [filterText, setFilterText] = useState('');
@@ -166,18 +191,12 @@ export function ChildNoteList({
   const [focusedIdx, setFocusedIdx] = useState<number>(0);
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_STEP);
 
-  // Recents remote state
-  const [recents, setRecents] = useState<NoteSummary[]>([]);
-  const [recentsLoading, setRecentsLoading] = useState(false);
-
   // CRUD dialog states
   const [createOpen, setCreateOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<ChildRowItem | null>(null);
   const [moveSingleTarget, setMoveSingleTarget] = useState<ChildRowItem | null>(null);
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
   const [trashTarget, setTrashTarget] = useState<ChildRowItem | null>(null);
-  const [trashBusy, setTrashBusy] = useState(false);
-  const [bulkTrashBusy, setBulkTrashBusy] = useState(false);
 
   const listRef = useRef<HTMLDivElement>(null);
   const activeSlug = route.name === 'note' ? route.slug : undefined;
@@ -200,24 +219,10 @@ export function ChildNoteList({
   }, [selectionKey]);
 
   useEffect(() => {
-    if (!open || selection.kind !== 'recents') return;
-    let cancelled = false;
-    setRecentsLoading(true);
-    brainApi
-      .listRecentNotes(40)
-      .then((list) => {
-        if (!cancelled) setRecents(list);
-      })
-      .catch(() => {
-        // Fallback handled silently
-      })
-      .finally(() => {
-        if (!cancelled) setRecentsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, selection.kind, dataVersion]);
+    if (open && selection.kind === 'recents' && recentNotes.length === 0 && !recentNotesLoading) {
+      void refreshRecentNotes();
+    }
+  }, [open, selection.kind, recentNotes.length, recentNotesLoading, refreshRecentNotes]);
 
   const { breadcrumbs, subChips, rawItems, defaultNewFolder, defaultNewTreePath, baseDir } =
     useMemo(() => {
@@ -230,7 +235,7 @@ export function ChildNoteList({
 
       if (selection.kind === 'recents') {
         crumbs.push({ label: 'Recents' });
-        items = recents.map((n) => ({
+        items = recentNotes.map((n) => ({
           key: `note:${n.slug}:${n.rel_path}`,
           kind: 'note',
           slug: n.slug,
@@ -379,7 +384,7 @@ export function ChildNoteList({
         defaultNewTreePath: newTreePath,
         baseDir: folderBase,
       };
-    }, [selection, recents, tree, folders, onSelect]);
+    }, [selection, recentNotes, tree, folders, onSelect]);
 
   const filteredAndSorted = useMemo(() => {
     const q = deferredFilter.trim().toLowerCase();
@@ -485,89 +490,148 @@ export function ChildNoteList({
     }
   };
 
-  const handleSingleTrash = async () => {
-    if (!trashTarget || trashBusy) return;
-    setTrashBusy(true);
-    try {
-      const res = await brainApi.trashNote(trashTarget.slug, 'manual');
-      const trashId = res.trashed_item?.id;
-      const itemTitle = trashTarget.title;
-      setTrashTarget(null);
-      bumpDataVersion();
-      void refreshTrashCount();
-      if (activeSlug === trashTarget.slug) {
-        navigate('/');
-      }
-      pushToast({
-        kind: 'info',
-        title: 'Moved to Trash',
-        detail: `${itemTitle} (30-day Trash Bin).`,
-        action: trashId
-          ? {
-              label: 'Undo',
-              onClick: async () => {
-                try {
-                  const restored = await brainApi.restoreTrashedItem(trashId);
-                  bumpDataVersion();
-                  void refreshTrashCount();
-                  pushToast({
-                    kind: 'success',
-                    title: 'Restored from Trash',
-                    detail: restored.restored_rel_path || itemTitle,
-                  });
-                } catch (err) {
-                  pushToast({
-                    kind: 'error',
-                    title: 'Restore failed',
-                    detail: err instanceof Error ? err.message : 'Unable to restore',
-                  });
-                }
-              },
-            }
-          : undefined,
-      });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Trash failed',
-        detail: err instanceof Error ? err.message : 'Unable to move to Trash',
-      });
-    } finally {
-      setTrashBusy(false);
+  const handleSingleTrash = () => {
+    if (!trashTarget) return;
+    const target = trashTarget;
+    const itemTitle = target.title;
+
+    // 0 ms optimistic delete: dismiss dialog, prune BrainContext immediately
+    setTrashTarget(null);
+    const rollback = optimisticRemove({ paths: [target.relPath] });
+    if (activeSlug === target.slug) {
+      navigate('/');
     }
+
+    const trashPromise = brainApi.trashNote(target.slug, 'manual');
+    const toastId = pushToast({
+      kind: 'info',
+      title: 'Moved to Trash',
+      detail: `${itemTitle} (30-day Trash Bin).`,
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await trashPromise;
+            const trashId = res.trashed_item?.id;
+            if (!trashId) return;
+            const restored = await brainApi.restoreTrashedItem(trashId);
+            if (typeof restored.trash_count === 'number') {
+              setTrashCount(restored.trash_count);
+            }
+            bumpDataVersion();
+            void refreshTrashCount();
+            pushToast({
+              kind: 'success',
+              title: 'Restored from Trash',
+              detail: restored.restored_rel_path || itemTitle,
+            });
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Restore failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore',
+            });
+          }
+        },
+      },
+    });
+
+    void trashPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+      })
+      .catch((err) => {
+        rollback();
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: 'Trash failed',
+          detail: err instanceof Error ? err.message : 'Unable to move to Trash — view restored.',
+        });
+      });
   };
 
-  const handleBulkTrash = async () => {
+  const handleBulkTrash = () => {
     const paths = Array.from(selectedPaths);
-    if (paths.length === 0 || bulkTrashBusy) return;
-    setBulkTrashBusy(true);
-    try {
-      const res = await brainApi.bulkTrash(paths, 'manual_bulk');
-      setSelectedPaths(new Set());
-      setSelectMode(false);
-      bumpDataVersion();
-      void refreshTrashCount();
-      pushToast({
-        kind: res.failed.length > 0 ? 'warn' : 'info',
-        title: `Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`,
-        detail:
-          res.failed.length > 0
-            ? `${res.failed.length} failed · recoverable for 30 days.`
-            : 'Synced across devices · recoverable for 30 days.',
-        action: {
-          label: 'Open Trash Bin',
-          onClick: () => navigate('/studio/hygiene?tab=trash'),
+    if (paths.length === 0) return;
+
+    const prevSelection = new Set(selectedPaths);
+    const prevSelectMode = selectMode;
+
+    // 0 ms optimistic bulk delete
+    setSelectedPaths(new Set());
+    setSelectMode(false);
+    const rollback = optimisticRemove({ paths });
+
+    const count = paths.length;
+    const bulkPromise = brainApi.bulkTrash(paths, 'manual_bulk');
+    const toastId = pushToast({
+      kind: 'info',
+      title: `Moved ${count} item${count === 1 ? '' : 's'} to Trash`,
+      detail: 'Synced across devices · recoverable for 30 days.',
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await bulkPromise;
+            const ids = res.trashed_items.map((item) => item.id).filter(Boolean);
+            if (ids.length === 0) return;
+            if (ids.length === 1) {
+              const restored = await brainApi.restoreTrashedItem(ids[0]);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            } else {
+              const restored = await brainApi.bulkRestoreTrash(ids);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            }
+            bumpDataVersion();
+            void refreshTrashCount();
+            pushToast({
+              kind: 'success',
+              title: `Restored ${ids.length} item${ids.length === 1 ? '' : 's'}`,
+              detail: 'Returned to active vault.',
+            });
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Undo failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore items',
+            });
+          }
         },
+      },
+    });
+
+    void bulkPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+        if (res.failed.length > 0) {
+          bumpDataVersion();
+          pushToast({
+            kind: 'warn',
+            title: `${res.failed.length} item${res.failed.length === 1 ? '' : 's'} could not be trashed`,
+            detail: res.failed[0]?.error,
+          });
+        }
+      })
+      .catch((err) => {
+        rollback();
+        setSelectedPaths(prevSelection);
+        setSelectMode(prevSelectMode);
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: 'Bulk trash failed',
+          detail: err instanceof Error ? err.message : 'Unable to move selected items — restored.',
+        });
       });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Bulk trash failed',
-        detail: err instanceof Error ? err.message : 'Unable to move selected items',
-      });
-    } finally {
-      setBulkTrashBusy(false);
-    }
   };
 
   if (!open) return null;
@@ -727,18 +791,15 @@ export function ChildNoteList({
               )}
             </div>
 
-            <select
+            <UiSelect<ChildSortMode>
+              size="sm"
               className="child-sort-select"
               value={sortMode}
-              onChange={(e) => setSortMode(e.target.value as ChildSortMode)}
+              onValueChange={setSortMode}
+              options={CHILD_SORT_OPTIONS}
+              align="end"
               aria-label="Sort files"
-            >
-              <option value="updated">Updated</option>
-              <option value="name-asc">Name ↑</option>
-              <option value="name-desc">Name ↓</option>
-              <option value="words">Words</option>
-              <option value="backlinks">Backlinks</option>
-            </select>
+            />
           </div>
         </div>
 
@@ -750,8 +811,8 @@ export function ChildNoteList({
           role="listbox"
           aria-label="Notes in selected location"
         >
-          {selection.kind === 'recents' && recentsLoading && recents.length === 0 ? (
-            <div className="child-pane-empty mono">Loading recent notes...</div>
+          {selection.kind === 'recents' && recentNotesLoading && recentNotes.length === 0 ? (
+            <ChildListSkeleton rows={8} />
           ) : visibleItems.length === 0 ? (
             <div className="child-pane-empty">
               <div>No notes match this filter.</div>
@@ -796,17 +857,12 @@ export function ChildNoteList({
                     }}
                   >
                     {selectMode && (
-                      <input
-                        type="checkbox"
+                      <UiCheckbox
                         className="child-row-checkbox"
                         checked={isChecked}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={(e) =>
-                          handleToggleSelectRow(
-                            idx,
-                            item.relPath,
-                            (e.nativeEvent as MouseEvent).shiftKey,
-                          )
+                        onCheckedChange={(_next, shiftKey) =>
+                          handleToggleSelectRow(idx, item.relPath, shiftKey)
                         }
                         aria-label={`Select ${item.title}`}
                       />
@@ -935,10 +991,10 @@ export function ChildNoteList({
               <UiButton
                 size="sm"
                 variant="danger"
-                disabled={selectedPaths.size === 0 || bulkTrashBusy}
-                onClick={() => void handleBulkTrash()}
+                disabled={selectedPaths.size === 0}
+                onClick={handleBulkTrash}
               >
-                {bulkTrashBusy ? <IconLoader size={12} /> : <IconTrash size={12} />}
+                <IconTrash size={12} />
                 <span>Trash ({selectedPaths.size})</span>
               </UiButton>
               <UiButton
@@ -1019,7 +1075,6 @@ export function ChildNoteList({
               title={trashTarget.title}
               relPath={trashTarget.relPath}
               backlinkCount={trashTarget.backlinkCount}
-              busy={trashBusy}
               onConfirm={handleSingleTrash}
             />
           )}

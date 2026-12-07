@@ -1,6 +1,6 @@
 # Domain Model — Obsidian Living Brain
 
-> Formal Domain-Driven Design (DDD) model derived from `/grill-with-docs` v3 (ADRs `0001`–`0017`). All names strictly obey [glossary.md](glossary.md).
+> Formal Domain-Driven Design (DDD) model derived from `/grill-with-docs` v3.2 (ADRs `0001`–`0019`). All names strictly obey [glossary.md](glossary.md).
 
 ---
 
@@ -107,6 +107,7 @@ flowchart LR
   4. **Non-Destructive Telemetry Merge (ADR-0014):** Periodic 30-second VPS `tailscale status --json` peer discovery enriches `tailnet_ip`, `is_tailscale_online`, and registers offline peers (with VPS Hub pinned at `100%` / `synced`), but MUST NEVER overwrite higher-precision live sync progress (`last_sync_seq`, `synced_files`, `progress_pct`, `state: syncing|conflict`) reported by an active `brain-companion` WebSocket session.
   5. **Soft-Delete Sync Law (ADR-0016):** Online single (`DELETE /api/notes/:slug`) and bulk (`POST /api/notes/bulk-trash`) deletions MUST NEVER immediately unlink a note permanently. Instead, `braind` MUST atomically move the file to `_system/_trash/<ts>__<encoded-path>`, persist a `TrashedItem` with `expires_at = deleted_at + 30 days`, purge active index/graph/tree rows, append a `sync_log` `delete` op and broadcast a WebSocket `delete` delta to Mac/Windows/Android, and schedule an attributed Git commit. Restoring reverses the move, reindexes, and broadcasts a WebSocket `upsert` delta; permanent unlink occurs only via explicit Trash purge/empty or the automatic 30-day expiry sweep.
   6. **Atomic Link-Preserving Rename (ADR-0016):** `PATCH /api/notes/:slug/rename` MUST validate against path traversal and `vault-only` prefixes, preserve frontmatter UUIDv7 `id:`, rewrite path-qualified wikilinks across active notes, broadcast a WebSocket `rename` delta, and commit to Git.
+  7. **Batched Transactional Delete Invariant (ADR-0019):** Multi-file (`soft_delete_paths_batch`) and recursive folder (`soft_delete_folder`) soft-deletes MUST execute inside `tokio::task::spawn_blocking` using **one single SQLite WAL transaction (`BEGIN IMMEDIATE ... COMMIT`)**, reuse indexed `notes` metadata (`word_count`, `size_bytes`, `content_sha256`, `title`) to skip redundant disk hashing, emit **one single `VaultBatchDeleted` (`vault_batch_deleted`) SSE event** (never `N` per-file SSE broadcasts), and schedule one debounced Git commit.
 
 ### Context 2: Security & Policy
 - **Aggregate Root: `ZonePolicy`**
@@ -170,6 +171,7 @@ flowchart LR
   1. **Zero Auto-Precheck on Linked or Substantive Notes (ADR-0017):** `recommended_precheck` MUST ALWAYS be `false` for any note where `backlinks_count > 0` OR `word_count >= 150`.
   2. **Vault-Only & Trash Exclusion (ADR-0017):** Hygiene scans and optional Jev trash scoring MUST strictly exclude `vault-only` paths and `_system/_trash/` quarantine files.
   3. **Hierarchy-Only Primary Rail (ADR-0016):** Pane 1 of `brain-web` renders `Tree | Folders` hierarchy nodes only; leaf note lists live exclusively in the collapsible Pane 2 **Child File Sidebar** or the dedicated `/browse` **Miller Columns Explorer**.
+  4. **Optimistic Snapshot Rollback & Zero-Native Controls (ADR-0018, ADR-0019):** `brain-web` executes 100% of interactive controls via `@ui-sdk/react` primitives (`UiSelect`, `UiCheckbox`, `UiSwitch`, `UiMenu`, `UiAlertDialog`) inside a Grouped 4-Item Header IA (`Dashboard`, `Browse`, `Visualize ▾`, `Studio ▾`), and any Optimistic Vault Mutation (`BrainContext` pruning during delete) MUST capture a pre-mutation snapshot and roll back automatically on API error while suppressing SSE refetch storms during settle.
 
 ---
 
@@ -188,5 +190,6 @@ All subsystems inside `braind` communicate asynchronously via typed in-process d
 | `AgentProposalApproved` | Web Agent Inspector / Obsidian Companion | Canonical Vault, Native Sync Engine, Git Historian | Applies unified diff atomically, broadcasts delta to devices, commits with `agent(<id>)+approved-by(owner)` |
 | `DeviceSyncUpdated` (`device_sync_updated`) | Native Sync Engine / Tailscale Peer Discovery | `sync_devices` SQLite Table, Web Portal SSE (`/api/events`) | Updates device sync progress (`%`, `last_sync_seq / head_seq`, `state`, online status) and streams live telemetry to Sidebar & Dashboard |
 | `NoteRenamed` | Web CRUD API (`PATCH /api/notes/:slug/rename`) | Canonical Vault, Indexer, Native Sync Engine, Git Historian | Atomically moves file preserving `id:`, rewrites path-qualified wikilinks, broadcasts WS `rename` delta, commits to Git |
-| `NoteTrashed` | Web CRUD API (`DELETE /api/notes/:slug`, `POST /api/notes/bulk-trash`) | Soft-Delete Trash Bin, Indexer, Native Sync Engine, Git Historian, Web SSE | Quarantines file in `_system/_trash/`, inserts 30-day `trashed_items` row, purges active index/graph/tree, broadcasts WS `delete` delta, commits to Git |
+| `NoteTrashed` | Web CRUD API (`DELETE /api/notes/:slug`) | Soft-Delete Trash Bin, Indexer, Native Sync Engine, Git Historian, Web SSE | Quarantines single file in `_system/_trash/`, inserts 30-day `trashed_items` row, purges active index/graph/tree, broadcasts WS `delete` delta, commits to Git |
+| `VaultBatchDeleted` (`vault_batch_deleted`) | Batched Trash Pipeline (`soft_delete_paths_batch`, `soft_delete_folder` — ADR-0019) | Soft-Delete Trash Bin, Indexer (single WAL tx), Native Sync Engine, Git Historian (single debounced commit), Web Portal SSE (`/api/events`) | Atomically quarantines `N` files/folder entries in one `BEGIN IMMEDIATE ... COMMIT` SQLite WAL transaction reusing indexed metadata, emits **one** batched SSE event (`deleted_paths`, `trashed_ids`, `count`, `new_trash_count`) preventing refetch storms, broadcasts WS `delete` deltas, and reconciles `BrainContext` optimistic state |
 | `NoteRestored` | Trash Bin API (`POST /api/studio/trash/:id/restore`) | Canonical Vault, Indexer, Native Sync Engine, Git Historian, Web SSE | Moves file out of `_system/_trash/` to `original_rel_path`, reindexes OFM/FTS5/Graph/Tree, broadcasts WS `upsert` delta, commits to Git |

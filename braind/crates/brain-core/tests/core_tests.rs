@@ -1263,5 +1263,129 @@ fn test_soft_delete_folder_and_rename_folder_safety_and_restore() {
     );
 }
 
+#[test]
+fn test_batched_200_file_nested_folder_soft_delete_benchmark_and_bulk_restore() {
+    let dir = TempDir::new().unwrap();
+    let vault_dir = dir.path().join("vault");
+    let db_path = dir.path().join("index.db");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    // Use real on-disk SQLite WAL DB so the benchmark measures authentic WAL commit performance
+    let db = Arc::new(BrainDb::open(&db_path).unwrap());
+    let store = SyncStore::new(vault_dir.clone(), Arc::clone(&db));
+
+    // Seed 200 files across 10 nested subdirectories: 190 indexed .md + 10 unindexed .canvas/.base/.sync-conflict
+    let mut expected_paths: Vec<String> = Vec::with_capacity(200);
+    for sub in 0..10 {
+        let sub_dir = format!("BenchFolder/Sub{sub:02}/Deep");
+        fs::create_dir_all(vault_dir.join(&sub_dir)).unwrap();
+        for i in 0..19 {
+            let rel = format!("{sub_dir}/note-{sub:02}-{i:02}.md");
+            let content = format!(
+                "---\ntitle: \"Bench Note {sub:02}-{i:02}\"\n---\n# Bench Note {sub:02}-{i:02}\n\nFast batched transactional soft delete benchmark body text.\n"
+            );
+            fs::write(vault_dir.join(&rel), content).unwrap();
+            expected_paths.push(rel);
+        }
+        let extra_rel = match sub % 3 {
+            0 => format!("{sub_dir}/board-{sub:02}.canvas"),
+            1 => format!("{sub_dir}/table-{sub:02}.base"),
+            _ => format!("{sub_dir}/dup-{sub:02}.sync-conflict-20261207.md"),
+        };
+        fs::write(vault_dir.join(&extra_rel), r#"{"nodes":[],"edges":[]}"#).unwrap();
+        expected_paths.push(extra_rel);
+    }
+    assert_eq!(expected_paths.len(), 200);
+
+    // Reindex vault so all 190 normal .md files (+ sync-conflict .md) are indexed in SQLite
+    let reindex_stats = store.reindex_vault().unwrap();
+    assert!(reindex_stats.indexed_notes >= 190);
+
+    // Benchmark single-transaction batched soft_delete_folder on 200 files
+    let start = std::time::Instant::now();
+    let trash_out = store
+        .soft_delete_folder("BenchFolder", &Actor::Web, None)
+        .unwrap();
+    let delete_elapsed = start.elapsed();
+    eprintln!(
+        "[bench] soft_delete_folder (200 nested files, SQLite WAL on disk): {} ms",
+        delete_elapsed.as_millis()
+    );
+
+    assert_eq!(trash_out.folder_path, "BenchFolder");
+    assert_eq!(trash_out.trashed_count, 200);
+    assert_eq!(trash_out.trashed_items.len(), 200);
+    assert_eq!(trash_out.trashed_sync_seqs.len(), 200);
+    assert_eq!(trash_out.removed_empty_dirs, 21); // 10 Deep + 10 SubXX + 1 BenchFolder
+    assert!(!vault_dir.join("BenchFolder").exists());
+    assert_eq!(db.count_trashed_items().unwrap(), 200);
+    assert!(
+        delete_elapsed < std::time::Duration::from_millis(500),
+        "200-file batched soft_delete_folder took {} ms (budget < 500ms)",
+        delete_elapsed.as_millis()
+    );
+
+    // Verify indexed metadata was reused (title, word_count, sha256) and active index purged
+    let sample_md = trash_out
+        .trashed_items
+        .iter()
+        .find(|i| i.original_rel_path == "BenchFolder/Sub00/Deep/note-00-00.md")
+        .expect("indexed note in trashed_items");
+    assert_eq!(sample_md.title, "Bench Note 00-00");
+    assert!(sample_md.word_count > 5);
+    assert!(sample_md.content_sha256.is_some());
+    assert!(
+        db.get_note_by_path("BenchFolder/Sub00/Deep/note-00-00.md", &AccessScope::Owner)
+            .unwrap()
+            .is_none()
+    );
+
+    // Verify unindexed .canvas/.base files used fs::metadata cleanly
+    let sample_canvas = trash_out
+        .trashed_items
+        .iter()
+        .find(|i| i.original_rel_path == "BenchFolder/Sub00/Deep/board-00.canvas")
+        .expect("canvas in trashed_items");
+    assert!(sample_canvas.size_bytes > 0);
+    assert_eq!(sample_canvas.word_count, 0);
+
+    // Benchmark & verify single-transaction restore_trashed_items_batch brings all 200 files back
+    let ids: Vec<String> = trash_out
+        .trashed_items
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    let restore_start = std::time::Instant::now();
+    let restore_out = store
+        .restore_trashed_items_batch(&ids, &Actor::Web)
+        .unwrap();
+    let restore_elapsed = restore_start.elapsed();
+    eprintln!(
+        "[bench] restore_trashed_items_batch (200 nested files, SQLite WAL on disk): {} ms",
+        restore_elapsed.as_millis()
+    );
+
+    assert_eq!(restore_out.restored_count, 200);
+    assert_eq!(restore_out.restored_paths.len(), 200);
+    assert!(restore_out.failed.is_empty());
+    assert_eq!(db.count_trashed_items().unwrap(), 0);
+    for rel in &expected_paths {
+        assert!(
+            vault_dir.join(rel).exists(),
+            "restored file missing on disk: {rel}"
+        );
+    }
+    assert!(
+        db.get_note_by_path("BenchFolder/Sub00/Deep/note-00-00.md", &AccessScope::Owner)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get_note_by_path("BenchFolder/Sub09/Deep/note-09-18.md", &AccessScope::Owner)
+            .unwrap()
+            .is_some()
+    );
+}
+
 
 

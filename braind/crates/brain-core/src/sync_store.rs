@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::db::{AccessScope, BrainDb, NoteRecord, NoteUpsert, TrashedItemRecord};
+use crate::db::{
+    AccessScope, BrainDb, NoteEdgesBatchEntry, NoteRecord, NoteUpsert, RestoreBatchDbEntry,
+    SoftDeleteBatchDbEntry, TrashedItemRecord,
+};
 use crate::domain::Actor;
 use crate::domain::frontmatter::{
     derive_slug, ensure_uuidv7, parse_frontmatter, serialize_document,
@@ -57,11 +60,52 @@ pub struct SoftDeleteOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkTrashFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkTrashOutcome {
+    pub trashed_items: Vec<TrashedItemRecord>,
+    pub failed: Vec<BulkTrashFailure>,
+    #[serde(skip)]
+    pub trashed_sync_seqs: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreOutcome {
     pub id: String,
     pub restored_rel_path: String,
     pub sync_seq: i64,
     pub note: Option<NoteRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkRestoreFailure {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoredBatchItem {
+    pub id: String,
+    pub restored_rel_path: String,
+    pub sync_seq: i64,
+    pub slug: Option<String>,
+    #[serde(skip)]
+    pub content_sha256: String,
+    #[serde(skip)]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkRestoreOutcome {
+    pub restored_count: usize,
+    pub restored_paths: Vec<String>,
+    pub failed: Vec<BulkRestoreFailure>,
+    #[serde(skip)]
+    pub restored_items: Vec<RestoredBatchItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +154,14 @@ pub struct SyncStore {
 
 type RawLinks = Vec<(String, String)>;
 type IndexedWithLinks = (IndexedFileInfo, RawLinks);
+
+struct PendingRestoreMeta {
+    id: String,
+    rel_path: String,
+    slug: Option<String>,
+    sha: String,
+    content: Option<String>,
+}
 
 impl SyncStore {
     pub fn new(vault_dir: PathBuf, db: Arc<BrainDb>) -> Self {
@@ -437,8 +489,8 @@ impl SyncStore {
     }
 
     /// Soft-delete ANY non-vault-only, non-protected vault file into `_system/_trash/` (30-day retention).
-    /// Moves file atomically, inserts into `trashed_items`, removes from active SQLite tables if indexed,
-    /// and appends `op = 'delete'` to `sync_log` so connected devices cleanly drop the active file.
+    /// Reuses SQLite-indexed metadata (skipping redundant file read & SHA-256 hashing on indexed notes),
+    /// moves the file atomically, and commits all DB updates in ONE SQLite `BEGIN IMMEDIATE` transaction.
     pub fn soft_delete_path(
         &self,
         rel_path: &str,
@@ -460,39 +512,20 @@ impl SyncStore {
             return Err(BrainError::NotFound(clean));
         }
 
-        let raw_bytes = fs::read(&abs)?;
-        let size_bytes = raw_bytes.len();
-        let content_sha256 = sha256_hex(&raw_bytes);
-
-        let existing_note = self.db.get_note_by_path(&clean, &AccessScope::Owner)?;
-        let (title, word_count) = if let Some(ref note) = existing_note {
-            (note.title.clone(), note.word_count)
-        } else if clean.ends_with(".md")
-            && let Ok(text) = String::from_utf8(raw_bytes.clone())
-        {
-            let parsed = parse_frontmatter(&text);
-            let fallback_title = clean
-                .rsplit('/')
-                .next()
-                .unwrap_or(&clean)
-                .strip_suffix(".md")
-                .unwrap_or(&clean);
-            let ofm = parse_ofm(
-                &parsed.body,
-                parsed.frontmatter.title.as_deref(),
-                fallback_title,
-                &parsed.frontmatter.tags,
-            );
-            (ofm.title, ofm.word_count)
-        } else {
-            let fname = clean.rsplit('/').next().unwrap_or(&clean);
-            let stem = fname
-                .rsplit_once('.')
-                .map(|(s, _)| s)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fname);
-            (stem.to_string(), 0)
-        };
+        let indexed_meta = self.db.lookup_indexed_notes_meta(std::slice::from_ref(&clean))?;
+        let (note_id, title, word_count, size_bytes, content_sha256) =
+            if let Some(meta) = indexed_meta.get(&clean) {
+                (
+                    Some(meta.id.clone()),
+                    meta.title.clone(),
+                    meta.word_count,
+                    meta.size_bytes,
+                    Some(meta.content_sha256.clone()),
+                )
+            } else {
+                let size_bytes = fs::metadata(&abs)?.len() as usize;
+                (None, fallback_title_from_rel_path(&clean), 0, size_bytes, None)
+            };
 
         let now = Utc::now();
         let epoch_ms = now.timestamp_millis();
@@ -508,7 +541,7 @@ impl SyncStore {
             trash_abs = self.vault_dir.join(&trash_rel_path);
         }
 
-        move_file_atomic(&abs, &trash_abs)?;
+        move_file_atomic_no_mkdir(&abs, &trash_abs)?;
 
         let id = Uuid::now_v7().to_string();
         let deleted_at = now.to_rfc3339();
@@ -520,28 +553,208 @@ impl SyncStore {
 
         let trashed_item = TrashedItemRecord {
             id,
-            original_rel_path: clean.clone(),
+            original_rel_path: clean,
             trash_rel_path,
             title,
             reason: clean_reason,
             size_bytes,
             word_count,
-            content_sha256: Some(content_sha256),
+            content_sha256,
             deleted_at,
             expires_at,
             days_remaining: 30,
         };
 
-        self.db.insert_trashed_item(&trashed_item)?;
-        let _ = self.db.delete_note_by_path(&clean)?;
-
-        let sync_seq = self
-            .db
-            .append_sync_log(&clean, "delete", None, None, &actor.as_tag())?;
+        let entry = SoftDeleteBatchDbEntry {
+            note_id,
+            trashed_item: trashed_item.clone(),
+        };
+        let sync_seqs = match self.db.apply_soft_delete_batch(&[entry], &actor.as_tag()) {
+            Ok(seqs) => seqs,
+            Err(err) => {
+                let _ = move_file_atomic(&trash_abs, &abs);
+                return Err(err);
+            }
+        };
+        let sync_seq = sync_seqs.into_iter().next().unwrap_or(0);
 
         Ok(SoftDeleteOutcome {
             trashed_item,
             sync_seq,
+        })
+    }
+
+    /// Ultra-fast batched transactional soft-delete for multiple vault files (ADR-0019):
+    /// - Performs ONE bulk SQLite metadata lookup (zero redundant disk reads or SHA-256 hashing on indexed `.md` files)
+    /// - Only calls `fs::metadata` for unindexed `.canvas`/`.base`/`.sync-conflict-*` files
+    /// - Moves all valid files atomically into `_system/_trash/`
+    /// - Commits ALL DB purges (`notes`, `notes_fts`, `note_facets`, `edges`, `note_chunks`,
+    ///   `triage_queue`, `staged_proposals`), `trashed_items` inserts, and `sync_log` entries
+    ///   inside ONE single SQLite `BEGIN IMMEDIATE ... COMMIT` transaction.
+    pub fn soft_delete_paths_batch(
+        &self,
+        rel_paths: &[String],
+        actor: &Actor,
+        reason: &str,
+    ) -> BrainResult<BulkTrashOutcome> {
+        let clean_reason = {
+            let r = reason.trim();
+            if r.is_empty() { "manual" } else { r }.to_string()
+        };
+
+        let mut failed: Vec<BulkTrashFailure> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::with_capacity(rel_paths.len());
+        let mut valid_targets: Vec<(String, PathBuf)> = Vec::with_capacity(rel_paths.len());
+
+        for raw in rel_paths {
+            let clean = match Self::sanitize_rel_path(raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    failed.push(BulkTrashFailure {
+                        path: raw.clone(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !seen.insert(clean.clone()) {
+                continue;
+            }
+            if ZoneGatekeeper::is_vault_only_path(&clean) {
+                failed.push(BulkTrashFailure {
+                    path: clean.clone(),
+                    error: BrainError::VaultOnlyBlocked(clean).to_string(),
+                });
+                continue;
+            }
+            if ZoneGatekeeper::is_protected_system_path(&clean, true) {
+                failed.push(BulkTrashFailure {
+                    path: clean.clone(),
+                    error: format!("cannot trash protected system path: {clean}"),
+                });
+                continue;
+            }
+            let abs = self.vault_dir.join(&clean);
+            if !abs.exists() || !abs.is_file() {
+                failed.push(BulkTrashFailure {
+                    path: clean.clone(),
+                    error: BrainError::NotFound(clean).to_string(),
+                });
+                continue;
+            }
+            valid_targets.push((clean, abs));
+        }
+
+        if valid_targets.is_empty() {
+            return Ok(BulkTrashOutcome {
+                trashed_items: Vec::new(),
+                failed,
+                trashed_sync_seqs: Vec::new(),
+            });
+        }
+
+        let clean_paths: Vec<String> = valid_targets.iter().map(|(c, _)| c.clone()).collect();
+        let indexed_meta = self.db.lookup_indexed_notes_meta(&clean_paths)?;
+
+        let trash_dir = self.vault_dir.join("_system/_trash");
+        fs::create_dir_all(&trash_dir)?;
+
+        let now = Utc::now();
+        let epoch_ms = now.timestamp_millis();
+        let deleted_at = now.to_rfc3339();
+        let expires_at = (now + chrono::Duration::days(30)).to_rfc3339();
+
+        let mut used_trash_paths: HashSet<String> = HashSet::with_capacity(valid_targets.len());
+        let mut moved_files: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(valid_targets.len());
+        let mut db_entries: Vec<SoftDeleteBatchDbEntry> = Vec::with_capacity(valid_targets.len());
+
+        for (idx, (clean, abs)) in valid_targets.into_iter().enumerate() {
+            let (note_id, title, word_count, size_bytes, content_sha256) =
+                if let Some(meta) = indexed_meta.get(&clean) {
+                    (
+                        Some(meta.id.clone()),
+                        meta.title.clone(),
+                        meta.word_count,
+                        meta.size_bytes,
+                        Some(meta.content_sha256.clone()),
+                    )
+                } else {
+                    let size_bytes = match fs::metadata(&abs) {
+                        Ok(md) => md.len() as usize,
+                        Err(err) => {
+                            failed.push(BulkTrashFailure {
+                                path: clean,
+                                error: err.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    (None, fallback_title_from_rel_path(&clean), 0, size_bytes, None)
+                };
+
+            let encoded_name = encode_trash_filename(&clean);
+            let mut trash_rel_path = format!("_system/_trash/{epoch_ms}__{encoded_name}");
+            let mut trash_abs = self.vault_dir.join(&trash_rel_path);
+            if used_trash_paths.contains(&trash_rel_path) || trash_abs.exists() {
+                let short = &Uuid::now_v7().to_string()[..8];
+                trash_rel_path = format!("_system/_trash/{epoch_ms}_{idx}_{short}__{encoded_name}");
+                trash_abs = self.vault_dir.join(&trash_rel_path);
+            }
+
+            if let Err(err) = move_file_atomic_no_mkdir(&abs, &trash_abs) {
+                failed.push(BulkTrashFailure {
+                    path: clean,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+
+            used_trash_paths.insert(trash_rel_path.clone());
+            moved_files.push((abs, trash_abs));
+
+            let trashed_item = TrashedItemRecord {
+                id: Uuid::now_v7().to_string(),
+                original_rel_path: clean,
+                trash_rel_path,
+                title,
+                reason: clean_reason.clone(),
+                size_bytes,
+                word_count,
+                content_sha256,
+                deleted_at: deleted_at.clone(),
+                expires_at: expires_at.clone(),
+                days_remaining: 30,
+            };
+
+            db_entries.push(SoftDeleteBatchDbEntry {
+                note_id,
+                trashed_item,
+            });
+        }
+
+        if db_entries.is_empty() {
+            return Ok(BulkTrashOutcome {
+                trashed_items: Vec::new(),
+                failed,
+                trashed_sync_seqs: Vec::new(),
+            });
+        }
+
+        let trashed_sync_seqs = match self.db.apply_soft_delete_batch(&db_entries, &actor.as_tag()) {
+            Ok(seqs) => seqs,
+            Err(err) => {
+                for (orig_abs, trash_abs) in moved_files.into_iter().rev() {
+                    let _ = move_file_atomic(&trash_abs, &orig_abs);
+                }
+                return Err(err);
+            }
+        };
+
+        let trashed_items = db_entries.into_iter().map(|e| e.trashed_item).collect();
+        Ok(BulkTrashOutcome {
+            trashed_items,
+            failed,
+            trashed_sync_seqs,
         })
     }
 
@@ -605,6 +818,240 @@ impl SyncStore {
             restored_rel_path: target_rel,
             sync_seq,
             note: restored_note,
+        })
+    }
+
+    /// Bulk-restore quarantined items from `_system/_trash/` back to their original paths
+    /// (with non-clobbering disambiguation) in ONE SQLite `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// Enables instant 1-click Undo on deleted folders and bulk selections.
+    pub fn restore_trashed_items_batch(
+        &self,
+        ids: &[String],
+        actor: &Actor,
+    ) -> BrainResult<BulkRestoreOutcome> {
+        let mut seen: HashSet<String> = HashSet::with_capacity(ids.len());
+        let mut unique_ids: Vec<String> = Vec::with_capacity(ids.len());
+        for raw_id in ids {
+            let trimmed = raw_id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_ids.push(trimmed.to_string());
+            }
+        }
+
+        if unique_ids.is_empty() {
+            return Ok(BulkRestoreOutcome {
+                restored_count: 0,
+                restored_paths: Vec::new(),
+                failed: Vec::new(),
+                restored_items: Vec::new(),
+            });
+        }
+
+        let items_map = self.db.get_trashed_items_by_ids(&unique_ids)?;
+        let taxonomy = self.load_taxonomy();
+
+        let mut failed: Vec<BulkRestoreFailure> = Vec::new();
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut moved_files: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(unique_ids.len());
+        let mut db_entries: Vec<RestoreBatchDbEntry> = Vec::with_capacity(unique_ids.len());
+        let mut pending_meta: Vec<PendingRestoreMeta> = Vec::with_capacity(unique_ids.len());
+        let mut pending_links: Vec<(String, RawLinks)> = Vec::new();
+        let mut security_alerts: Vec<(String, ZoneEvaluation)> = Vec::new();
+
+        for id in unique_ids {
+            let Some(item) = items_map.get(&id) else {
+                failed.push(BulkRestoreFailure {
+                    id: id.clone(),
+                    error: format!("trashed item {id} not found"),
+                });
+                continue;
+            };
+
+            if !ZoneGatekeeper::is_trash_path(&item.trash_rel_path) {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: format!("invalid trash path: {}", item.trash_rel_path),
+                });
+                continue;
+            }
+
+            let trash_abs = self.vault_dir.join(&item.trash_rel_path);
+            if !trash_abs.exists() || !trash_abs.is_file() {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: format!("trashed file missing on disk: {}", item.trash_rel_path),
+                });
+                continue;
+            }
+
+            let orig_clean = match Self::sanitize_rel_path(&item.original_rel_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    failed.push(BulkRestoreFailure {
+                        id: item.id.clone(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if ZoneGatekeeper::is_vault_only_path(&orig_clean) {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: BrainError::VaultOnlyBlocked(orig_clean).to_string(),
+                });
+                continue;
+            }
+            if ZoneGatekeeper::is_protected_system_path(&orig_clean, true) {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: format!("cannot restore into protected path: {orig_clean}"),
+                });
+                continue;
+            }
+
+            let target_rel = self.resolve_non_clobbering_restore_path(&orig_clean);
+            let target_abs = self.vault_dir.join(&target_rel);
+            if let Some(parent) = target_abs.parent()
+                && created_dirs.insert(parent.to_path_buf())
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+
+            if let Err(err) = move_file_atomic_no_mkdir(&trash_abs, &target_abs) {
+                failed.push(BulkRestoreFailure {
+                    id: item.id.clone(),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+
+            let bytes = match fs::read(&target_abs) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = move_file_atomic(&target_abs, &trash_abs);
+                    failed.push(BulkRestoreFailure {
+                        id: item.id.clone(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let sha = sha256_hex(&bytes);
+            let ws_content = if bytes.len() <= 256 * 1024 {
+                String::from_utf8(bytes.clone()).ok()
+            } else {
+                None
+            };
+
+            let mut note_upsert = None;
+            let mut slug = None;
+            if target_rel.ends_with(".md")
+                && !target_rel.starts_with("_system/_conflicts/")
+                && let Ok(text) = String::from_utf8(bytes)
+                && let Some((upsert, zone_eval, raw_links)) =
+                    prepare_markdown_upsert(&target_rel, &text, 0, actor, &taxonomy)
+            {
+                slug = Some(upsert.slug.clone());
+                if !raw_links.is_empty() {
+                    pending_links.push((upsert.id.clone(), raw_links));
+                }
+                if zone_eval.alert_message.is_some() {
+                    security_alerts.push((target_rel.clone(), zone_eval));
+                }
+                note_upsert = Some(upsert);
+            }
+
+            moved_files.push((trash_abs, target_abs));
+            pending_meta.push(PendingRestoreMeta {
+                id: item.id.clone(),
+                rel_path: target_rel.clone(),
+                slug,
+                sha: sha.clone(),
+                content: ws_content,
+            });
+            db_entries.push(RestoreBatchDbEntry {
+                trash_id: item.id.clone(),
+                restored_rel_path: target_rel,
+                content_sha256: sha,
+                note_upsert,
+            });
+        }
+
+        if db_entries.is_empty() {
+            return Ok(BulkRestoreOutcome {
+                restored_count: 0,
+                restored_paths: Vec::new(),
+                failed,
+                restored_items: Vec::new(),
+            });
+        }
+
+        let sync_seqs = match self.db.apply_restore_batch(&db_entries, &actor.as_tag()) {
+            Ok(seqs) => seqs,
+            Err(err) => {
+                for (trash_abs, target_abs) in moved_files.into_iter().rev() {
+                    let _ = move_file_atomic(&target_abs, &trash_abs);
+                }
+                return Err(err);
+            }
+        };
+
+        // Resolve outgoing wikilink/embed edges for restored Markdown notes in one batch transaction
+        if !pending_links.is_empty() {
+            let mut resolved_batch: Vec<NoteEdgesBatchEntry> =
+                Vec::with_capacity(pending_links.len());
+            for (source_id, links) in pending_links {
+                let mut resolved = Vec::new();
+                for (target, etype) in links {
+                    if let Some(info) = self.db.resolve_wikilink_target(&target)? {
+                        resolved.push((info.id, etype, 1));
+                    }
+                }
+                resolved_batch.push((source_id, resolved));
+            }
+            let _ = self.db.replace_edges_batch(&resolved_batch);
+        }
+
+        for (rel_path, zone_eval) in security_alerts {
+            if let Some(ref alert) = zone_eval.alert_message {
+                let meta = serde_json::json!({
+                    "alert": alert,
+                    "reasons": zone_eval.secret_reasons,
+                    "demoted_from_public": zone_eval.demoted_from_public
+                });
+                let _ = self.db.record_audit_log(
+                    "zone-gatekeeper",
+                    "security_demotion",
+                    Some(&rel_path),
+                    Some(&meta.to_string()),
+                );
+            }
+        }
+
+        let mut restored_paths = Vec::with_capacity(pending_meta.len());
+        let mut restored_items = Vec::with_capacity(pending_meta.len());
+        for (meta, seq) in pending_meta.into_iter().zip(sync_seqs) {
+            restored_paths.push(meta.rel_path.clone());
+            restored_items.push(RestoredBatchItem {
+                id: meta.id,
+                restored_rel_path: meta.rel_path,
+                sync_seq: seq,
+                slug: meta.slug,
+                content_sha256: meta.sha,
+                content: meta.content,
+            });
+        }
+
+        Ok(BulkRestoreOutcome {
+            restored_count: restored_items.len(),
+            restored_paths,
+            failed,
+            restored_items,
         })
     }
 
@@ -881,14 +1328,9 @@ impl SyncStore {
             depth_b.cmp(&depth_a).then_with(|| a.cmp(b))
         });
 
-        let mut trashed_items: Vec<TrashedItemRecord> = Vec::with_capacity(files.len());
-        let mut trashed_sync_seqs: Vec<i64> = Vec::with_capacity(files.len());
-
-        for rel_file in files {
-            let outcome = self.soft_delete_path(&rel_file, actor, eff_reason)?;
-            trashed_items.push(outcome.trashed_item);
-            trashed_sync_seqs.push(outcome.sync_seq);
-        }
+        let batch = self.soft_delete_paths_batch(&files, actor, eff_reason)?;
+        let trashed_items = batch.trashed_items;
+        let trashed_sync_seqs = batch.trashed_sync_seqs;
 
         // Remove now-empty directories deepest-first (never vault root, never non-empty dirs)
         dirs.sort_by(|a, b| {
@@ -1324,99 +1766,16 @@ impl SyncStore {
         resolve_edges_now: bool,
         taxonomy: &TaxonomyManifest,
     ) -> BrainResult<Option<IndexedWithLinks>> {
-        let mut parsed_doc = parse_frontmatter(raw);
-        let zone_eval = ZoneGatekeeper::evaluate(rel_path, &parsed_doc.frontmatter, raw);
-
-        if zone_eval.zone == SecurityZone::VaultOnly {
+        let Some((upsert, zone_eval, raw_links)) =
+            prepare_markdown_upsert(rel_path, raw, sync_seq, actor, taxonomy)
+        else {
             let _ = self.db.delete_note_by_path(rel_path)?;
             return Ok(None);
-        }
-
-        let note_id = ensure_uuidv7(&mut parsed_doc.frontmatter);
-        let fallback_title = rel_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(rel_path)
-            .strip_suffix(".md")
-            .unwrap_or(rel_path);
-        let ofm = parse_ofm(
-            &parsed_doc.body,
-            parsed_doc.frontmatter.title.as_deref(),
-            fallback_title,
-            &parsed_doc.frontmatter.tags,
-        );
-
-        let sha = sha256_hex(raw.as_bytes());
-        let slug = derive_slug(rel_path);
-        let frontmatter_json = serialize_frontmatter_json(&parsed_doc.frontmatter);
-
-        let (default_author_type, default_author_id) = match actor {
-            Actor::Agent(id) => ("agent".to_string(), id.clone()),
-            Actor::Jev => ("agent".to_string(), "jev".to_string()),
-            Actor::Web => ("human".to_string(), "owner".to_string()),
-            Actor::Human(id) => ("human".to_string(), id.clone()),
         };
 
-        let author_type = parsed_doc
-            .frontmatter
-            .author_type
-            .clone()
-            .unwrap_or(default_author_type);
-        let author_id = parsed_doc
-            .frontmatter
-            .author_id
-            .clone()
-            .unwrap_or(default_author_id);
-
-        let headings_text = ofm
-            .headings
-            .iter()
-            .map(|h| h.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let tags_text = ofm.tags.join(" ");
-
-        let effective_tree_path = taxonomy.resolve_effective_tree_path(
-            parsed_doc.frontmatter.tree_path.as_deref(),
-            rel_path,
-        );
-        let excerpt = build_clean_excerpt(&ofm.plain_text, &ofm.title, 140);
-        let size_bytes = raw.len();
-
-        let upsert = NoteUpsert {
-            id: note_id.clone(),
-            rel_path: rel_path.to_string(),
-            slug,
-            title: ofm.title.clone(),
-            security_zone: zone_eval.zone,
-            tree_path: effective_tree_path,
-            tree_facets: parsed_doc.frontmatter.tree_facets.clone(),
-            note_type: parsed_doc.frontmatter.note_type.clone(),
-            maturity: parsed_doc.frontmatter.maturity,
-            author_type,
-            author_id,
-            content_sha256: sha,
-            sync_seq,
-            word_count: ofm.word_count,
-            size_bytes,
-            excerpt,
-            frontmatter_json,
-            rendered_html: ofm.rendered_html,
-            tags_text,
-            headings_text,
-            body_text: ofm.plain_text,
-            chunks: ofm.chunks.into_iter().map(|c| (c, None)).collect(),
-        };
-
+        let note_id = upsert.id.clone();
+        let title = upsert.title.clone();
         self.db.upsert_note(&upsert)?;
-
-        let mut raw_links: Vec<(String, String)> = Vec::new();
-        for wl in &ofm.wikilinks {
-            raw_links.push((wl.target.clone(), "wikilink".to_string()));
-        }
-        for emb in &ofm.embeds {
-            raw_links.push((emb.target.clone(), "embed".to_string()));
-        }
 
         if resolve_edges_now {
             let mut resolved = Vec::new();
@@ -1446,11 +1805,122 @@ impl SyncStore {
             IndexedFileInfo {
                 note_id,
                 zone_eval,
-                title: ofm.title,
+                title,
             },
             raw_links,
         )))
     }
+}
+
+fn prepare_markdown_upsert(
+    rel_path: &str,
+    raw: &str,
+    sync_seq: i64,
+    actor: &Actor,
+    taxonomy: &TaxonomyManifest,
+) -> Option<(NoteUpsert, ZoneEvaluation, RawLinks)> {
+    let mut parsed_doc = parse_frontmatter(raw);
+    let zone_eval = ZoneGatekeeper::evaluate(rel_path, &parsed_doc.frontmatter, raw);
+
+    if zone_eval.zone == SecurityZone::VaultOnly {
+        return None;
+    }
+
+    let note_id = ensure_uuidv7(&mut parsed_doc.frontmatter);
+    let fallback_title = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .strip_suffix(".md")
+        .unwrap_or(rel_path);
+    let ofm = parse_ofm(
+        &parsed_doc.body,
+        parsed_doc.frontmatter.title.as_deref(),
+        fallback_title,
+        &parsed_doc.frontmatter.tags,
+    );
+
+    let sha = sha256_hex(raw.as_bytes());
+    let slug = derive_slug(rel_path);
+    let frontmatter_json = serialize_frontmatter_json(&parsed_doc.frontmatter);
+
+    let (default_author_type, default_author_id) = match actor {
+        Actor::Agent(id) => ("agent".to_string(), id.clone()),
+        Actor::Jev => ("agent".to_string(), "jev".to_string()),
+        Actor::Web => ("human".to_string(), "owner".to_string()),
+        Actor::Human(id) => ("human".to_string(), id.clone()),
+    };
+
+    let author_type = parsed_doc
+        .frontmatter
+        .author_type
+        .clone()
+        .unwrap_or(default_author_type);
+    let author_id = parsed_doc
+        .frontmatter
+        .author_id
+        .clone()
+        .unwrap_or(default_author_id);
+
+    let headings_text = ofm
+        .headings
+        .iter()
+        .map(|h| h.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tags_text = ofm.tags.join(" ");
+
+    let effective_tree_path = taxonomy.resolve_effective_tree_path(
+        parsed_doc.frontmatter.tree_path.as_deref(),
+        rel_path,
+    );
+    let excerpt = build_clean_excerpt(&ofm.plain_text, &ofm.title, 140);
+    let size_bytes = raw.len();
+
+    let mut raw_links: RawLinks = Vec::new();
+    for wl in &ofm.wikilinks {
+        raw_links.push((wl.target.clone(), "wikilink".to_string()));
+    }
+    for emb in &ofm.embeds {
+        raw_links.push((emb.target.clone(), "embed".to_string()));
+    }
+
+    let upsert = NoteUpsert {
+        id: note_id,
+        rel_path: rel_path.to_string(),
+        slug,
+        title: ofm.title,
+        security_zone: zone_eval.zone,
+        tree_path: effective_tree_path,
+        tree_facets: parsed_doc.frontmatter.tree_facets.clone(),
+        note_type: parsed_doc.frontmatter.note_type.clone(),
+        maturity: parsed_doc.frontmatter.maturity,
+        author_type,
+        author_id,
+        content_sha256: sha,
+        sync_seq,
+        word_count: ofm.word_count,
+        size_bytes,
+        excerpt,
+        frontmatter_json,
+        rendered_html: ofm.rendered_html,
+        tags_text,
+        headings_text,
+        body_text: ofm.plain_text,
+        chunks: ofm.chunks.into_iter().map(|c| (c, None)).collect(),
+    };
+
+    Some((upsert, zone_eval, raw_links))
+}
+
+fn fallback_title_from_rel_path(rel_path: &str) -> String {
+    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = fname
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fname);
+    stem.to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -1718,11 +2188,8 @@ pub fn encode_trash_filename(rel_path: &str) -> String {
     }
 }
 
-/// Atomically move a file (using `fs::rename` with cross-device copy+sync+remove fallback).
-fn move_file_atomic(src: &Path, dst: &Path) -> BrainResult<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
+/// Atomically move a file when parent directory is already guaranteed to exist.
+fn move_file_atomic_no_mkdir(src: &Path, dst: &Path) -> BrainResult<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -1732,4 +2199,12 @@ fn move_file_atomic(src: &Path, dst: &Path) -> BrainResult<()> {
             Ok(())
         }
     }
+}
+
+/// Atomically move a file (using `fs::rename` with cross-device copy+sync+remove fallback).
+fn move_file_atomic(src: &Path, dst: &Path) -> BrainResult<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_file_atomic_no_mkdir(src, dst)
 }

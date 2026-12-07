@@ -412,12 +412,14 @@ export interface SoftDeleteResponse {
   ok?: boolean;
   deleted_rel_path: string;
   sync_seq?: number;
+  trash_count?: number;
   trashed_item: TrashedItem;
 }
 
 export interface BulkTrashResponse {
   ok?: boolean;
   trashed_count: number;
+  trash_count?: number;
   trashed_items: TrashedItem[];
   failed: Array<{ path: string; error: string }>;
 }
@@ -440,6 +442,7 @@ export interface FolderTrashResponse {
   ok?: boolean;
   folder_path: string;
   trashed_count: number;
+  trash_count?: number;
   removed_empty_dirs: number;
   trashed_items: TrashedItem[];
 }
@@ -457,7 +460,16 @@ export interface RestoreTrashedResponse {
   id: string;
   restored_rel_path: string;
   sync_seq?: number;
+  trash_count?: number;
   note: NoteSummary | null;
+}
+
+export interface BulkRestoreResponse {
+  ok?: boolean;
+  restored_count: number;
+  restored_paths: string[];
+  failed: Array<{ id: string; error: string }>;
+  trash_count?: number;
 }
 
 export interface PurgeTrashedResponse {

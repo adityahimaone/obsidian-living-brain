@@ -9,6 +9,15 @@ export {
   UiDialogTitle,
   UiDialogTrigger,
 } from './Dialog';
+export {
+  UiAlertDialog,
+  UiAlertDialogBackdrop,
+  UiAlertDialogClose,
+  UiAlertDialogContent,
+  UiAlertDialogDescription,
+  UiAlertDialogTitle,
+  UiAlertDialogTrigger,
+} from './UiAlertDialog';
 export { UiTabs, UiTabsList, UiTabsPanel, UiTabsTab } from './Tabs';
 export {
   UiPopover,
@@ -28,3 +37,31 @@ export {
   UiFieldError,
   UiFieldLabel,
 } from './Field';
+export {
+  UiSelect,
+  UiSelectContent,
+  UiSelectGroup,
+  UiSelectGroupLabel,
+  UiSelectItem,
+  UiSelectRoot,
+  UiSelectSeparator,
+  UiSelectTrigger,
+  UiSelectValue,
+} from './UiSelect';
+export type { UiSelectOption, UiSelectProps } from './UiSelect';
+export { UiCheckbox } from './UiCheckbox';
+export type { CheckedState, UiCheckboxProps } from './UiCheckbox';
+export { UiSwitch } from './UiSwitch';
+export type { UiSwitchProps } from './UiSwitch';
+export {
+  UiMenu,
+  UiMenuContent,
+  UiMenuGroup,
+  UiMenuGroupLabel,
+  UiMenuItem,
+  UiMenuItemIcon,
+  UiMenuItemIndicator,
+  UiMenuSeparator,
+  UiMenuShortcut,
+  UiMenuTrigger,
+} from './UiMenu';

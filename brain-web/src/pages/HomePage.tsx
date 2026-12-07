@@ -3,8 +3,8 @@ import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { colorForDomain, formatRelativeTime, maturityLabel } from '@/lib/format';
 import { Link, useRouter } from '@/lib/router';
-import type { CanvasSummary, NoteSummary, StudioActivityResponse } from '@/types/brain';
-import { DitherSkeleton } from '@/components/DitherSurface';
+import type { CanvasSummary, StudioActivityResponse } from '@/types/brain';
+import { DashboardSkeleton, ShimmerBlock } from '@/components/Skeletons';
 import { DeviceSyncPanel } from '@/components/DeviceSyncPanel';
 import { UiButton, UiField, UiFieldLabel, UiInput } from '@/components/ui';
 import {
@@ -18,9 +18,16 @@ import {
 } from '@/components/Icons';
 
 export function HomePage() {
-  const { auth, tree, dataVersion, pushToast, bumpDataVersion } = useBrain();
+  const {
+    auth,
+    tree,
+    recentNotes,
+    recentNotesLoading,
+    dataVersion,
+    pushToast,
+    bumpDataVersion,
+  } = useBrain();
   const { navigate } = useRouter();
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
   const [canvases, setCanvases] = useState<CanvasSummary[]>([]);
   const [activity, setActivity] = useState<StudioActivityResponse | null>(null);
   const [triageCount, setTriageCount] = useState<number | null>(null);
@@ -32,13 +39,14 @@ export function HomePage() {
   const [captureBody, setCaptureBody] = useState('');
   const [captureBusy, setCaptureBusy] = useState(false);
 
+  const notes = recentNotes.slice(0, 18);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     const load = async () => {
       try {
-        const [noteList, canvasList, act, tr, pr, cf] = await Promise.all([
-          brainApi.listNotes({ limit: 18 }),
+        const [canvasList, act, tr, pr, cf] = await Promise.all([
           brainApi.listCanvases().catch(() => []),
           brainApi.getStudioActivity().catch(() => null),
           brainApi.listTriage().catch(() => []),
@@ -46,7 +54,6 @@ export function HomePage() {
           brainApi.listConflicts().catch(() => []),
         ]);
         if (!cancelled) {
-          setNotes(noteList);
           setCanvases(canvasList);
           setActivity(act);
           setTriageCount(act?.counts?.triage_pending ?? tr.filter((t) => t.status === 'PENDING').length);
@@ -132,48 +139,54 @@ export function HomePage() {
         </div>
       </header>
 
-      <div className="grid-stats">
-        <Link to="/studio/triage" className="stat-card">
-          <span className="stat-label">00-Inbox</span>
-          <span className="stat-value tabular">{inboxCount ?? '—'}</span>
-          <span className="stat-hint">Unfiled notes awaiting Jev</span>
-        </Link>
-        <Link to="/studio/triage" className="stat-card">
-          <span className="stat-label">Pending Triage</span>
-          <span
-            className="stat-value tabular"
-            style={{ color: (triageCount ?? 0) > 0 ? 'var(--accent)' : undefined }}
-          >
-            {triageCount ?? '—'}
-          </span>
-          <span className="stat-hint">Confidence &lt; 0.85 or sensitive</span>
-        </Link>
-        <Link to="/studio/agents" className="stat-card">
-          <span className="stat-label">Open Proposals</span>
-          <span
-            className="stat-value tabular"
-            style={{ color: (proposalCount ?? 0) > 0 ? 'var(--warn)' : undefined }}
-          >
-            {proposalCount ?? '—'}
-          </span>
-          <span className="stat-hint">Agent diffs on human notes</span>
-        </Link>
-        <Link to="/studio/conflicts" className="stat-card">
-          <span className="stat-label">Conflict Forks</span>
-          <span
-            className="stat-value tabular"
-            style={{ color: (conflictCount ?? 0) > 0 ? 'var(--danger)' : undefined }}
-          >
-            {conflictCount ?? '—'}
-          </span>
-          <span className="stat-hint">_system/_conflicts/*.conflict.md</span>
-        </Link>
-      </div>
+      {loading && !activity && recentNotesLoading && notes.length === 0 ? (
+        <DashboardSkeleton />
+      ) : (
+        <>
+          <div className="grid-stats">
+            <Link to="/studio/triage" className="stat-card">
+              <span className="stat-label">00-Inbox</span>
+              <span className="stat-value tabular">{inboxCount ?? '—'}</span>
+              <span className="stat-hint">Unfiled notes awaiting Jev</span>
+            </Link>
+            <Link to="/studio/triage" className="stat-card">
+              <span className="stat-label">Pending Triage</span>
+              <span
+                className="stat-value tabular"
+                style={{ color: (triageCount ?? 0) > 0 ? 'var(--accent)' : undefined }}
+              >
+                {triageCount ?? '—'}
+              </span>
+              <span className="stat-hint">Confidence &lt; 0.85 or sensitive</span>
+            </Link>
+            <Link to="/studio/agents" className="stat-card">
+              <span className="stat-label">Open Proposals</span>
+              <span
+                className="stat-value tabular"
+                style={{ color: (proposalCount ?? 0) > 0 ? 'var(--warn)' : undefined }}
+              >
+                {proposalCount ?? '—'}
+              </span>
+              <span className="stat-hint">Agent diffs on human notes</span>
+            </Link>
+            <Link to="/studio/conflicts" className="stat-card">
+              <span className="stat-label">Conflict Forks</span>
+              <span
+                className="stat-value tabular"
+                style={{ color: (conflictCount ?? 0) > 0 ? 'var(--danger)' : undefined }}
+              >
+                {conflictCount ?? '—'}
+              </span>
+              <span className="stat-hint">_system/_conflicts/*.conflict.md</span>
+            </Link>
+          </div>
 
-      {/* Per-Device Live Sync Progress & Telemetry */}
-      <div style={{ marginBottom: 24 }}>
-        <DeviceSyncPanel />
-      </div>
+          {/* Per-Device Live Sync Progress & Telemetry */}
+          <div style={{ marginBottom: 24 }}>
+            <DeviceSyncPanel />
+          </div>
+        </>
+      )}
 
       <section className="panel" style={{ marginBottom: 28 }}>
         <div className="panel-head">
@@ -267,11 +280,11 @@ export function HomePage() {
           </span>
         </div>
 
-        {loading && notes.length === 0 ? (
+        {(loading || recentNotesLoading) && notes.length === 0 ? (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <DitherSkeleton height={16} width="52%" />
-            <DitherSkeleton height={16} width="68%" />
-            <DitherSkeleton height={16} width="46%" />
+            <ShimmerBlock height={16} width="52%" />
+            <ShimmerBlock height={16} width="68%" />
+            <ShimmerBlock height={16} width="46%" />
           </div>
         ) : notes.length === 0 ? (
           <div className="empty-state">No notes indexed yet.</div>

@@ -334,6 +334,28 @@ impl AppState {
         let _ = self.events_tx.send(env);
     }
 
+    pub fn emit_vault_batch_deleted(
+        &self,
+        paths: Vec<String>,
+        folder_path: Option<String>,
+        trashed_count: usize,
+        trash_count: usize,
+    ) {
+        let env = SseEventEnvelope {
+            id: uuid::Uuid::now_v7().to_string(),
+            event_type: "vault_batch_deleted".to_string(),
+            timestamp: Utc::now().to_rfc3339(),
+            public_safe: false,
+            payload: serde_json::json!({
+                "paths": paths,
+                "folder_path": folder_path,
+                "trashed_count": trashed_count,
+                "trash_count": trash_count,
+            }),
+        };
+        let _ = self.events_tx.send(env);
+    }
+
     /// Resolve a note by UUIDv7 `id`, URL `slug`, OR vault `rel_path` strictly under `access`.
     pub fn resolve_note_flexible(
         &self,

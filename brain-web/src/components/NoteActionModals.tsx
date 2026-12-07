@@ -5,6 +5,12 @@ import { slugify } from '@/lib/format';
 import { useRouter } from '@/lib/router';
 import type { FolderNode, KnowledgeTreeNode, NoteSummary } from '@/types/brain';
 import {
+  UiAlertDialog,
+  UiAlertDialogBackdrop,
+  UiAlertDialogClose,
+  UiAlertDialogContent,
+  UiAlertDialogDescription,
+  UiAlertDialogTitle,
   UiButton,
   UiDialog,
   UiDialogBackdrop,
@@ -16,6 +22,8 @@ import {
   UiFieldDescription,
   UiFieldLabel,
   UiInput,
+  UiSelect,
+  type UiSelectOption,
 } from '@/components/ui';
 import {
   IconAlert,
@@ -88,6 +96,16 @@ export function CreateNoteDialog({
   }, [folders, defaultFolder]);
 
   const branchOptions = useMemo(() => collectTreeBranches(tree?.roots ?? []), [tree]);
+  const branchSelectOptions = useMemo<UiSelectOption<string>[]>(
+    () => [
+      { value: '__auto__', label: 'Auto-classify / Inbox' },
+      ...branchOptions.map((b) => ({
+        value: b.id,
+        label: `${b.label} (${b.id})`,
+      })),
+    ],
+    [branchOptions],
+  );
 
   useEffect(() => {
     if (open) {
@@ -192,19 +210,14 @@ export function CreateNoteDialog({
           {branchOptions.length > 0 && (
             <UiField name="new-note-branch">
               <UiFieldLabel>Knowledge Tree Branch (optional)</UiFieldLabel>
-              <select
-                className="input-field"
-                value={treePath}
-                onChange={(e) => setTreePath(e.target.value)}
+              <UiSelect
+                value={treePath || '__auto__'}
+                onValueChange={(next) => setTreePath(next === '__auto__' ? '' : next)}
+                options={branchSelectOptions}
                 disabled={busy}
-              >
-                <option value="">Auto-classify / Inbox</option>
-                {branchOptions.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.label} ({b.id})
-                  </option>
-                ))}
-              </select>
+                aria-label="Knowledge Tree Branch"
+                className="crud-select-full"
+              />
             </UiField>
           )}
 
@@ -579,23 +592,23 @@ export function TrashNoteDialog({
   onConfirm: () => Promise<void> | void;
 }) {
   return (
-    <UiDialog open={open} onOpenChange={onOpenChange}>
-      <UiDialogBackdrop />
-      <UiDialogContent className="crud-dialog crud-dialog-compact">
+    <UiAlertDialog open={open} onOpenChange={onOpenChange}>
+      <UiAlertDialogBackdrop />
+      <UiAlertDialogContent className="crud-dialog crud-dialog-compact">
         <div className="panel-head">
           <div>
-            <UiDialogTitle className="panel-title crud-dialog-title">
+            <UiAlertDialogTitle className="panel-title crud-dialog-title">
               <IconTrash size={14} />
               <span>Move to Trash (30-Day Bin)</span>
-            </UiDialogTitle>
-            <UiDialogDescription className="crud-dialog-desc">
+            </UiAlertDialogTitle>
+            <UiAlertDialogDescription className="crud-dialog-desc">
               Soft-deletes into <code className="mono">_system/_trash/</code> and syncs removal to
               connected devices. Recoverable for 30 days.
-            </UiDialogDescription>
+            </UiAlertDialogDescription>
           </div>
-          <UiDialogClose className="icon-btn" aria-label="Close trash confirmation">
+          <UiAlertDialogClose className="icon-btn" aria-label="Close trash confirmation">
             <IconX size={14} />
-          </UiDialogClose>
+          </UiAlertDialogClose>
         </div>
 
         <div className="crud-dialog-body">
@@ -620,7 +633,7 @@ export function TrashNoteDialog({
           )}
 
           <div className="crud-dialog-footer">
-            <UiDialogClose className="btn">Cancel</UiDialogClose>
+            <UiAlertDialogClose className="btn">Cancel</UiAlertDialogClose>
             <UiButton
               type="button"
               variant="danger"
@@ -632,7 +645,7 @@ export function TrashNoteDialog({
             </UiButton>
           </div>
         </div>
-      </UiDialogContent>
-    </UiDialog>
+      </UiAlertDialogContent>
+    </UiAlertDialog>
   );
 }

@@ -2,6 +2,7 @@ import type {
   AuthSession,
   BrainSseEvent,
   BulkMoveResponse,
+  BulkRestoreResponse,
   BulkTrashResponse,
   CanvasSummary,
   ConflictFork,
@@ -1158,6 +1159,7 @@ export const brainApi = {
       ok: Boolean(raw.ok ?? true),
       deleted_rel_path: String(raw.deleted_rel_path ?? trashed_item.original_rel_path),
       sync_seq: typeof raw.sync_seq === 'number' ? raw.sync_seq : undefined,
+      trash_count: typeof raw.trash_count === 'number' ? raw.trash_count : undefined,
       trashed_item,
     };
   },
@@ -1180,6 +1182,7 @@ export const brainApi = {
     return {
       ok: Boolean(raw.ok ?? true),
       trashed_count: Number(raw.trashed_count ?? trashed_items.length),
+      trash_count: typeof raw.trash_count === 'number' ? raw.trash_count : undefined,
       trashed_items,
       failed,
     };
@@ -1232,6 +1235,7 @@ export const brainApi = {
       ok: Boolean(raw.ok ?? true),
       folder_path: String(raw.folder_path ?? path),
       trashed_count: Number(raw.trashed_count ?? trashed_items.length),
+      trash_count: typeof raw.trash_count === 'number' ? raw.trash_count : undefined,
       removed_empty_dirs: Number(raw.removed_empty_dirs ?? 0),
       trashed_items,
     };
@@ -1399,10 +1403,33 @@ export const brainApi = {
       id: String(raw.id ?? id),
       restored_rel_path: String(raw.restored_rel_path ?? ''),
       sync_seq: typeof raw.sync_seq === 'number' ? raw.sync_seq : undefined,
+      trash_count: typeof raw.trash_count === 'number' ? raw.trash_count : undefined,
       note:
         raw.note && typeof raw.note === 'object'
           ? normalizeNoteSummary(raw.note as Record<string, unknown>)
           : null,
+    };
+  },
+
+  async bulkRestoreTrash(ids: string[]): Promise<BulkRestoreResponse> {
+    if (IS_DEMO_MODE) {
+      return { ok: true, restored_count: ids.length, restored_paths: [], failed: [], trash_count: 0 };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/studio/trash/bulk-restore', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+    const restored_paths = asArray<unknown>(raw.restored_paths).map(String);
+    const failed = asArray<Record<string, unknown>>(raw.failed).map((f) => ({
+      id: String(f.id ?? ''),
+      error: String(f.error ?? 'Failed'),
+    }));
+    return {
+      ok: Boolean(raw.ok ?? true),
+      restored_count: Number(raw.restored_count ?? restored_paths.length),
+      restored_paths,
+      failed,
+      trash_count: typeof raw.trash_count === 'number' ? raw.trash_count : undefined,
     };
   },
 
@@ -1838,6 +1865,7 @@ export const brainApi = {
         'device_sync_updated',
         'note_changed',
         'note_deleted',
+        'vault_batch_deleted',
       ];
       for (const t of namedTypes) {
         next.addEventListener(t, (e) => handleMsg(e as MessageEvent, t));

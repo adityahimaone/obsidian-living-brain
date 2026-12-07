@@ -12,6 +12,7 @@ import type { NoteDetail } from '@/types/brain';
 import { LocalMiniGraph } from '@/components/LocalMiniGraph';
 import { useLazyNoteEnhancers } from '@/components/LazyNoteEnhancers';
 import { MoveNoteDialog, RenameNoteDialog, TrashNoteDialog } from '@/components/NoteActionModals';
+import { NoteReaderSkeleton } from '@/components/Skeletons';
 import {
   IconBot,
   IconEdit,
@@ -28,7 +29,17 @@ import {
 const CodeMirrorEditor = lazy(() => import('@/components/CodeMirrorEditor'));
 
 export function NotePage({ slug }: { slug: string }) {
-  const { auth, theme, dataVersion, pushToast, bumpDataVersion, refreshTrashCount } = useBrain();
+  const {
+    auth,
+    theme,
+    dataVersion,
+    pushToast,
+    dismissToast,
+    bumpDataVersion,
+    refreshTrashCount,
+    setTrashCount,
+    optimisticRemove,
+  } = useBrain();
   const { navigate, search, ssrNote, clearSsrNote } = useRouter();
   const [note, setNote] = useState<NoteDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,7 +54,6 @@ export function NotePage({ slug }: { slug: string }) {
   const [renameOpen, setRenameOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
-  const [trashBusy, setTrashBusy] = useState(false);
 
   const proseRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
@@ -233,57 +243,69 @@ export function NotePage({ slug }: { slug: string }) {
     }
   };
 
-  const handleTrashNote = async () => {
-    if (!note || trashBusy) return;
-    setTrashBusy(true);
-    try {
-      const res = await brainApi.trashNote(note.slug, 'manual');
-      const trashId = res.trashed_item?.id;
-      const originalTitle = note.title;
-      setTrashOpen(false);
-      bumpDataVersion();
-      void refreshTrashCount();
-      navigate('/');
-      pushToast({
-        kind: 'info',
-        title: 'Moved to Trash',
-        detail: `${originalTitle} (recoverable for 30 days).`,
-        action: trashId
-          ? {
-              label: 'Undo',
-              onClick: async () => {
-                try {
-                  const restored = await brainApi.restoreTrashedItem(trashId);
-                  bumpDataVersion();
-                  void refreshTrashCount();
-                  pushToast({
-                    kind: 'success',
-                    title: 'Restored from Trash',
-                    detail: restored.restored_rel_path || originalTitle,
-                  });
-                  if (restored.note?.slug) {
-                    navigate(`/n/${encodeURIComponent(restored.note.slug)}`);
-                  }
-                } catch (err) {
-                  pushToast({
-                    kind: 'error',
-                    title: 'Undo failed',
-                    detail: err instanceof Error ? err.message : 'Unable to restore note',
-                  });
-                }
-              },
+  const handleTrashNote = () => {
+    if (!note) return;
+    const originalTitle = note.title;
+    const targetSlug = note.slug;
+    const targetRelPath = note.rel_path;
+
+    // 0 ms optimistic delete: close dialog, prune BrainContext, exit deleted note immediately
+    setTrashOpen(false);
+    const rollback = optimisticRemove({ paths: [targetRelPath] });
+    navigate('/');
+
+    const trashPromise = brainApi.trashNote(targetSlug, 'manual');
+    const toastId = pushToast({
+      kind: 'info',
+      title: 'Moved to Trash',
+      detail: `${originalTitle} (recoverable for 30 days).`,
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await trashPromise;
+            const trashId = res.trashed_item?.id;
+            if (!trashId) return;
+            const restored = await brainApi.restoreTrashedItem(trashId);
+            if (typeof restored.trash_count === 'number') {
+              setTrashCount(restored.trash_count);
             }
-          : undefined,
+            bumpDataVersion();
+            void refreshTrashCount();
+            pushToast({
+              kind: 'success',
+              title: 'Restored from Trash',
+              detail: restored.restored_rel_path || originalTitle,
+            });
+            if (restored.note?.slug) {
+              navigate(`/n/${encodeURIComponent(restored.note.slug)}`);
+            }
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Undo failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore note',
+            });
+          }
+        },
+      },
+    });
+
+    void trashPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+      })
+      .catch((err) => {
+        rollback();
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: 'Trash failed',
+          detail: err instanceof Error ? err.message : 'Unable to move note to Trash — restored.',
+        });
       });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Trash failed',
-        detail: err instanceof Error ? err.message : 'Unable to move note to Trash',
-      });
-    } finally {
-      setTrashBusy(false);
-    }
   };
 
   if (notFound) {
@@ -303,6 +325,10 @@ export function NotePage({ slug }: { slug: string }) {
         </div>
       </div>
     );
+  }
+
+  if (loading && !note && !matchingSsr) {
+    return <NoteReaderSkeleton showRail />;
   }
 
   const displayTitle = note?.title || matchingSsr?.title || slug;
@@ -503,7 +529,7 @@ export function NotePage({ slug }: { slug: string }) {
             </div>
           </div>
         ) : loading && !renderedHtml ? (
-          <div style={{ padding: '24px 0', color: 'var(--ink-3)' }}>Loading note...</div>
+          <NoteReaderSkeleton showRail={false} />
         ) : (
           <div
             ref={proseRef}
@@ -645,7 +671,6 @@ export function NotePage({ slug }: { slug: string }) {
             title={note.title}
             relPath={note.rel_path}
             backlinkCount={note.backlinks.length}
-            busy={trashBusy}
             onConfirm={handleTrashNote}
           />
         </>

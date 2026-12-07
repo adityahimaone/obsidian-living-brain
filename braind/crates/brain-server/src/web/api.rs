@@ -1147,6 +1147,17 @@ pub async fn get_events_sse(
                     "payload": env.payload,
                 })
                 .to_string()
+            } else if env.event_type == "vault_batch_deleted" {
+                serde_json::json!({
+                    "type": env.event_type,
+                    "paths": env.payload.get("paths").cloned().unwrap_or_else(|| serde_json::json!([])),
+                    "folder_path": env.payload.get("folder_path").cloned().unwrap_or(Value::Null),
+                    "trashed_count": env.payload.get("trashed_count").cloned().unwrap_or_else(|| serde_json::json!(0)),
+                    "trash_count": env.payload.get("trash_count").cloned().unwrap_or_else(|| serde_json::json!(0)),
+                    "timestamp": env.timestamp,
+                    "payload": env.payload,
+                })
+                .to_string()
             } else {
                 serde_json::json!({
                     "type": env.event_type,
@@ -2006,20 +2017,26 @@ pub async fn delete_note_by_slug(
         return auth_required_response();
     }
 
-    let Ok(Some(existing)) = state.resolve_note_flexible(&slug, &AccessScope::Owner) else {
-        return zero_leak_not_found();
-    };
-
     let reason = body
         .and_then(|Json(b)| b.reason)
         .or(q.reason)
         .unwrap_or_else(|| "manual".to_string());
 
-    match state
-        .store
-        .soft_delete_path(&existing.rel_path, &Actor::Web, &reason)
-    {
-        Ok(outcome) => {
+    let state_bg = Arc::clone(&state);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let Some(existing) = state_bg.resolve_note_flexible(&slug, &AccessScope::Owner)? else {
+            return Err(BrainError::NotFound(slug));
+        };
+        let outcome = state_bg
+            .store
+            .soft_delete_path(&existing.rel_path, &Actor::Web, &reason)?;
+        let trash_count = state_bg.db.count_trashed_items().unwrap_or(0);
+        Ok((outcome, trash_count))
+    })
+    .await;
+
+    match task_res {
+        Ok(Ok((outcome, trash_count))) => {
             state.broadcast_delta(
                 outcome.sync_seq,
                 "delete",
@@ -2052,13 +2069,19 @@ pub async fn delete_note_by_slug(
                 "deleted_rel_path": outcome.trashed_item.original_rel_path,
                 "sync_seq": outcome.sync_seq,
                 "trashed_item": outcome.trashed_item,
+                "trash_count": trash_count,
             }))
             .into_response()
         }
-        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
-        Err(err) => (
+        Ok(Err(BrainError::NotFound(_))) => zero_leak_not_found(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("blocking task failed: {join_err}")})),
         )
             .into_response(),
     }
@@ -2085,60 +2108,74 @@ pub async fn post_bulk_trash(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("bulk_trash");
+        .unwrap_or("bulk_trash")
+        .to_string();
+    let paths = payload.paths;
 
-    let mut trashed_items = Vec::new();
-    let mut failed = Vec::new();
+    let state_bg = Arc::clone(&state);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let outcome = state_bg
+            .store
+            .soft_delete_paths_batch(&paths, &Actor::Web, &reason)?;
+        let trash_count = state_bg.db.count_trashed_items().unwrap_or(0);
+        Ok::<_, BrainError>((outcome, trash_count))
+    })
+    .await;
 
-    for path in payload.paths {
-        match state.store.soft_delete_path(&path, &Actor::Web, reason) {
-            Ok(outcome) => {
+    match task_res {
+        Ok(Ok((outcome, trash_count))) => {
+            for (item, &seq) in outcome
+                .trashed_items
+                .iter()
+                .zip(outcome.trashed_sync_seqs.iter())
+            {
                 state.broadcast_delta(
-                    outcome.sync_seq,
+                    seq,
                     "delete",
-                    &outcome.trashed_item.original_rel_path,
+                    &item.original_rel_path,
                     None,
                     None,
                     None,
                     &Actor::Web.as_tag(),
                     None,
                 );
-                state.emit_note_deleted(
-                    &outcome.trashed_item.original_rel_path,
-                    outcome.sync_seq,
-                    &Actor::Web.as_tag(),
-                    Some(&outcome.trashed_item.id),
-                );
-                trashed_items.push(outcome.trashed_item);
             }
-            Err(err) => {
-                failed.push(serde_json::json!({
-                    "path": path,
-                    "error": err.to_string(),
-                }));
+
+            if !outcome.trashed_items.is_empty() {
+                let n = outcome.trashed_items.len();
+                let deleted_paths: Vec<String> = outcome
+                    .trashed_items
+                    .iter()
+                    .map(|i| i.original_rel_path.clone())
+                    .collect();
+                state.emit_vault_batch_deleted(deleted_paths, None, n, trash_count);
+                let _ = state.git_tx.send((
+                    Actor::Human(String::new()),
+                    format!("trash {n} item(s)"),
+                ));
+                let _ = state.tree_tx.send(format!("bulk_trash:{n}"));
             }
+
+            Json(serde_json::json!({
+                "ok": true,
+                "trashed_count": outcome.trashed_items.len(),
+                "trash_count": trash_count,
+                "trashed_items": outcome.trashed_items,
+                "failed": outcome.failed,
+            }))
+            .into_response()
         }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("blocking task failed: {join_err}")})),
+        )
+            .into_response(),
     }
-
-    if !trashed_items.is_empty() {
-        let n = trashed_items.len();
-        state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
-            reason: format!("bulk_trash:{n}"),
-        });
-        let _ = state.git_tx.send((
-            Actor::Human(String::new()),
-            format!("trash {n} item(s)"),
-        ));
-        let _ = state.tree_tx.send(format!("bulk_trash:{n}"));
-    }
-
-    Json(serde_json::json!({
-        "ok": true,
-        "trashed_count": trashed_items.len(),
-        "trashed_items": trashed_items,
-        "failed": failed,
-    }))
-    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2294,11 +2331,21 @@ pub async fn post_trash_folder(
         return auth_required_response();
     }
 
-    match state
-        .store
-        .soft_delete_folder(&payload.path, &Actor::Web, payload.reason.as_deref())
-    {
-        Ok(outcome) => {
+    let folder_path = payload.path;
+    let reason = payload.reason;
+    let state_bg = Arc::clone(&state);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let outcome =
+            state_bg
+                .store
+                .soft_delete_folder(&folder_path, &Actor::Web, reason.as_deref())?;
+        let trash_count = state_bg.db.count_trashed_items().unwrap_or(0);
+        Ok::<_, BrainError>((outcome, trash_count))
+    })
+    .await;
+
+    match task_res {
+        Ok(Ok((outcome, trash_count))) => {
             for (item, &seq) in outcome
                 .trashed_items
                 .iter()
@@ -2314,17 +2361,19 @@ pub async fn post_trash_folder(
                     &Actor::Web.as_tag(),
                     None,
                 );
-                state.emit_note_deleted(
-                    &item.original_rel_path,
-                    seq,
-                    &Actor::Web.as_tag(),
-                    Some(&item.id),
-                );
             }
 
-            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
-                reason: format!("trash_folder:{}", outcome.folder_path),
-            });
+            let deleted_paths: Vec<String> = outcome
+                .trashed_items
+                .iter()
+                .map(|i| i.original_rel_path.clone())
+                .collect();
+            state.emit_vault_batch_deleted(
+                deleted_paths,
+                Some(outcome.folder_path.clone()),
+                outcome.trashed_count,
+                trash_count,
+            );
             let _ = state.git_tx.send((
                 Actor::Human(String::new()),
                 format!(
@@ -2340,15 +2389,21 @@ pub async fn post_trash_folder(
                 "ok": true,
                 "folder_path": outcome.folder_path,
                 "trashed_count": outcome.trashed_count,
+                "trash_count": trash_count,
                 "removed_empty_dirs": outcome.removed_empty_dirs,
                 "trashed_items": outcome.trashed_items,
             }))
             .into_response()
         }
-        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
-        Err(err) => (
+        Ok(Err(BrainError::NotFound(_))) => zero_leak_not_found(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("blocking task failed: {join_err}")})),
         )
             .into_response(),
     }
@@ -2538,10 +2593,18 @@ pub async fn studio_post_trash_restore(
         return zero_leak_not_found();
     }
 
-    match state.store.restore_trashed_item(&id, &Actor::Web) {
-        Ok(outcome) => {
-            let content = state.store.read_raw_file(&outcome.restored_rel_path).ok();
-            let sha = content.as_deref().map(|c| sha256_hex(c.as_bytes()));
+    let state_bg = Arc::clone(&state);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let outcome = state_bg.store.restore_trashed_item(&id, &Actor::Web)?;
+        let content = state_bg.store.read_raw_file(&outcome.restored_rel_path).ok();
+        let sha = content.as_deref().map(|c| sha256_hex(c.as_bytes()));
+        let trash_count = state_bg.db.count_trashed_items().unwrap_or(0);
+        Ok::<_, BrainError>((outcome, content, sha, trash_count))
+    })
+    .await;
+
+    match task_res {
+        Ok(Ok((outcome, content, sha, trash_count))) => {
             let slug = outcome.note.as_ref().map(|n| n.slug.clone());
 
             state.broadcast_delta(
@@ -2578,14 +2641,94 @@ pub async fn studio_post_trash_restore(
                 "id": outcome.id,
                 "restored_rel_path": outcome.restored_rel_path,
                 "sync_seq": outcome.sync_seq,
+                "trash_count": trash_count,
                 "note": note_json,
             }))
             .into_response()
         }
-        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
-        Err(err) => (
+        Ok(Err(BrainError::NotFound(_))) => zero_leak_not_found(),
+        Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("blocking task failed: {join_err}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BulkRestoreTrashPayload {
+    pub ids: Vec<String>,
+}
+
+pub async fn studio_post_trash_bulk_restore(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<BulkRestoreTrashPayload>,
+) -> Response {
+    if !session.is_owner {
+        return zero_leak_not_found();
+    }
+
+    let ids = payload.ids;
+    let state_bg = Arc::clone(&state);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let outcome = state_bg
+            .store
+            .restore_trashed_items_batch(&ids, &Actor::Web)?;
+        let trash_count = state_bg.db.count_trashed_items().unwrap_or(0);
+        Ok::<_, BrainError>((outcome, trash_count))
+    })
+    .await;
+
+    match task_res {
+        Ok(Ok((outcome, trash_count))) => {
+            for item in &outcome.restored_items {
+                state.broadcast_delta(
+                    item.sync_seq,
+                    "upsert",
+                    &item.restored_rel_path,
+                    None,
+                    Some(item.content_sha256.clone()),
+                    item.content.clone(),
+                    &Actor::Web.as_tag(),
+                    None,
+                );
+            }
+
+            if outcome.restored_count > 0 {
+                let n = outcome.restored_count;
+                state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                    reason: format!("bulk_restore:{n}"),
+                });
+                let _ = state.git_tx.send((
+                    Actor::Web,
+                    format!("restore {n} item(s)"),
+                ));
+                let _ = state.tree_tx.send(format!("bulk_restore:{n}"));
+            }
+
+            Json(serde_json::json!({
+                "ok": true,
+                "restored_count": outcome.restored_count,
+                "restored_paths": outcome.restored_paths,
+                "failed": outcome.failed,
+                "trash_count": trash_count,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(join_err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("blocking task failed: {join_err}")})),
         )
             .into_response(),
     }

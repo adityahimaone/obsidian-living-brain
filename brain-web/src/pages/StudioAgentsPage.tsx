@@ -3,10 +3,22 @@ import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { formatRelativeTime } from '@/lib/format';
 import { Link } from '@/lib/router';
-import type { StagedProposal, StudioActivityResponse } from '@/types/brain';
-import { DitherSkeleton } from '@/components/DitherSurface';
-import { UiButton, UiTabs, UiTabsList, UiTabsPanel, UiTabsTab } from '@/components/ui';
-import { IconBot, IconCheck, IconGit, IconUndo, IconX } from '@/components/Icons';
+import type { GitCommitEntry, StagedProposal, StudioActivityResponse } from '@/types/brain';
+import { StudioListSkeleton } from '@/components/Skeletons';
+import {
+  UiAlertDialog,
+  UiAlertDialogBackdrop,
+  UiAlertDialogClose,
+  UiAlertDialogContent,
+  UiAlertDialogDescription,
+  UiAlertDialogTitle,
+  UiButton,
+  UiTabs,
+  UiTabsList,
+  UiTabsPanel,
+  UiTabsTab,
+} from '@/components/ui';
+import { IconAlert, IconBot, IconCheck, IconGit, IconLoader, IconUndo, IconX } from '@/components/Icons';
 
 function UnifiedDiffViewer({ diff }: { diff: string }) {
   const lines = diff.split(/\r?\n/);
@@ -37,6 +49,7 @@ export default function StudioAgentsPage() {
   const [activity, setActivity] = useState<StudioActivityResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [revertTarget, setRevertTarget] = useState<GitCommitEntry | null>(null);
 
   const load = useCallback(async () => {
     if (!auth.is_owner) {
@@ -86,10 +99,13 @@ export default function StudioAgentsPage() {
     }
   };
 
-  const handleRevert = async (sha: string, shortSha: string) => {
+  const handleConfirmRevert = async () => {
+    if (!revertTarget) return;
+    const { sha, short_sha: shortSha } = revertTarget;
     setBusyId(sha);
     try {
       await brainApi.revertCommit(sha);
+      setRevertTarget(null);
       bumpDataVersion();
       pushToast({
         kind: 'success',
@@ -164,10 +180,7 @@ export default function StudioAgentsPage() {
             </div>
 
             {loading && proposals.length === 0 ? (
-              <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <DitherSkeleton height={16} width="45%" />
-                <DitherSkeleton height={64} width="100%" />
-              </div>
+              <StudioListSkeleton rows={4} />
             ) : proposals.length === 0 ? (
               <div className="empty-state">No staged agent proposals.</div>
             ) : (
@@ -343,7 +356,7 @@ export default function StudioAgentsPage() {
                     <UiButton
                       size="sm"
                       disabled={busyId === commit.sha}
-                      onClick={() => void handleRevert(commit.sha, commit.short_sha)}
+                      onClick={() => setRevertTarget(commit)}
                     >
                       <IconUndo size={12} />
                       <span>Revert</span>
@@ -355,6 +368,64 @@ export default function StudioAgentsPage() {
           </section>
         </UiTabsPanel>
       </UiTabs>
+
+      <UiAlertDialog
+        open={Boolean(revertTarget)}
+        onOpenChange={(open) => {
+          if (!open && busyId === null) setRevertTarget(null);
+        }}
+      >
+        <UiAlertDialogBackdrop />
+        <UiAlertDialogContent className="crud-dialog crud-dialog-compact">
+          <div className="panel-head">
+            <div>
+              <UiAlertDialogTitle className="panel-title crud-dialog-title">
+                <IconUndo size={14} />
+                <span>Revert Git Commit?</span>
+              </UiAlertDialogTitle>
+              <UiAlertDialogDescription className="crud-dialog-desc">
+                Creates a reverse commit in the Canonical Vault repository and syncs the reverted
+                state across connected devices.
+              </UiAlertDialogDescription>
+            </div>
+            <UiAlertDialogClose className="icon-btn" aria-label="Close revert confirmation">
+              <IconX size={14} />
+            </UiAlertDialogClose>
+          </div>
+          {revertTarget && (
+            <div className="crud-dialog-body">
+              <div className="crud-target-card">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="mono" style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                    {revertTarget.short_sha}
+                  </span>
+                  <span className="pill">{revertTarget.author}</span>
+                </div>
+                <div style={{ fontSize: 13, marginTop: 4 }}>{revertTarget.message}</div>
+              </div>
+              <div className="lock-inline-notice is-warn">
+                <IconAlert size={14} className="lock-notice-icon" />
+                <span>
+                  This will modify files touched by commit <code className="mono">{revertTarget.short_sha}</code>.
+                </span>
+              </div>
+              <div className="crud-dialog-footer">
+                <UiAlertDialogClose className="btn" disabled={busyId === revertTarget.sha}>
+                  Cancel
+                </UiAlertDialogClose>
+                <UiButton
+                  variant="danger"
+                  disabled={busyId === revertTarget.sha}
+                  onClick={() => void handleConfirmRevert()}
+                >
+                  {busyId === revertTarget.sha ? <IconLoader size={13} /> : <IconUndo size={13} />}
+                  <span>{busyId === revertTarget.sha ? 'Reverting…' : 'Revert Commit'}</span>
+                </UiButton>
+              </div>
+            </div>
+          )}
+        </UiAlertDialogContent>
+      </UiAlertDialog>
     </div>
   );
 }

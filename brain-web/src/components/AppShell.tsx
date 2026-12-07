@@ -15,10 +15,14 @@ import {
 } from '@/components/FolderContextMenu';
 import {
   UiButton,
-  UiPopover,
-  UiPopoverClose,
-  UiPopoverContent,
-  UiPopoverTrigger,
+  UiMenu,
+  UiMenuContent,
+  UiMenuGroup,
+  UiMenuGroupLabel,
+  UiMenuItem,
+  UiMenuItemIcon,
+  UiMenuSeparator,
+  UiMenuTrigger,
   UiTabs,
   UiTabsList,
   UiTabsTab,
@@ -339,6 +343,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     folders,
     foldersLoading,
     trashCount,
+    studioCounts,
     toasts,
     pushToast,
     dismissToast,
@@ -469,6 +474,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const selectedFolderPath =
     childPaneOpen && childSelection.kind === 'folder' ? childSelection.folderPath : null;
 
+  const isVisualizeActive =
+    route.name === 'tree' || route.name === 'graph' || route.name === 'canvas';
+  const visualizeSubLabel =
+    route.name === 'tree'
+      ? 'Tree'
+      : route.name === 'graph'
+        ? 'Graph'
+        : route.name === 'canvas'
+          ? 'Canvas'
+          : null;
+
+  const isStudioActive =
+    route.name === 'studio-hygiene' ||
+    route.name === 'studio-triage' ||
+    route.name === 'studio-agents' ||
+    route.name === 'studio-conflicts';
+  const studioSubLabel =
+    route.name === 'studio-hygiene'
+      ? 'Hygiene'
+      : route.name === 'studio-triage'
+        ? 'Triage'
+        : route.name === 'studio-agents'
+          ? 'Agents'
+          : route.name === 'studio-conflicts'
+            ? 'Conflicts'
+            : null;
+  const studioTotalCount =
+    trashCount +
+    studioCounts.triage_pending +
+    studioCounts.proposals_open +
+    studioCounts.conflicts_open;
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -501,62 +538,170 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <BrainLogo size={24} variant="lockup" />
           </Link>
 
-          <nav className="topbar-nav" aria-label="Primary navigation">
+          <nav className="topbar-nav" aria-label="Primary navigation" data-nav-ia="grouped-4">
             <Link to="/" className={`nav-pill ${route.name === 'home' ? 'active' : ''}`}>
               <IconHome size={14} />
               <span>Dashboard</span>
             </Link>
+
             <Link to="/browse" className={`nav-pill ${route.name === 'browse' ? 'active' : ''}`}>
               <IconColumns size={14} />
               <span>Browse</span>
             </Link>
-            <Link to="/tree" className={`nav-pill ${route.name === 'tree' ? 'active' : ''}`}>
-              <IconTree size={14} />
-              <span>Tree</span>
-            </Link>
-            <Link to="/graph" className={`nav-pill ${route.name === 'graph' ? 'active' : ''}`}>
-              <IconGraph size={14} />
-              <span>Graph</span>
-            </Link>
-            <Link
-              to="/canvas/knowledge-tree"
-              className={`nav-pill ${route.name === 'canvas' ? 'active' : ''}`}
-            >
-              <IconCanvas size={14} />
-              <span>Canvas</span>
-            </Link>
+
+            <UiMenu>
+              <UiMenuTrigger
+                className={`nav-pill nav-menu-trigger ${isVisualizeActive ? 'active' : ''}`}
+                data-nav-group="visualize"
+                aria-label="Visualize views menu"
+              >
+                <IconGraph size={14} />
+                <span>Visualize</span>
+                {visualizeSubLabel && (
+                  <span className="nav-active-sub" aria-hidden="true">
+                    <span className="nav-active-dot" />
+                    <span>{visualizeSubLabel}</span>
+                  </span>
+                )}
+                <IconChevronDown size={12} className="nav-chevron" />
+              </UiMenuTrigger>
+              <UiMenuContent align="start" side="bottom" className="nav-dropdown-menu">
+                <UiMenuGroup>
+                  <UiMenuGroupLabel>Spatial Views</UiMenuGroupLabel>
+                  <UiMenuItem
+                    value="tree"
+                    label="Knowledge Tree"
+                    active={route.name === 'tree'}
+                    onSelect={() => navigate('/tree')}
+                  >
+                    <UiMenuItemIcon>
+                      <IconTree size={14} />
+                    </UiMenuItemIcon>
+                    <span className="ui-menu-item-label">Knowledge Tree</span>
+                    {route.name === 'tree' && <span className="nav-menu-active-dot" aria-hidden="true" />}
+                  </UiMenuItem>
+                  <UiMenuItem
+                    value="graph"
+                    label="Graph View"
+                    active={route.name === 'graph'}
+                    onSelect={() => navigate('/graph')}
+                  >
+                    <UiMenuItemIcon>
+                      <IconGraph size={14} />
+                    </UiMenuItemIcon>
+                    <span className="ui-menu-item-label">Graph View</span>
+                    {route.name === 'graph' && <span className="nav-menu-active-dot" aria-hidden="true" />}
+                  </UiMenuItem>
+                  <UiMenuItem
+                    value="canvas"
+                    label="Canvas Viewer"
+                    active={route.name === 'canvas'}
+                    onSelect={() => navigate('/canvas/knowledge-tree')}
+                  >
+                    <UiMenuItemIcon>
+                      <IconCanvas size={14} />
+                    </UiMenuItemIcon>
+                    <span className="ui-menu-item-label">Canvas Viewer</span>
+                    {route.name === 'canvas' && <span className="nav-menu-active-dot" aria-hidden="true" />}
+                  </UiMenuItem>
+                </UiMenuGroup>
+              </UiMenuContent>
+            </UiMenu>
+
             {auth.is_owner && (
-              <>
-                <Link
-                  to="/studio/hygiene"
-                  className={`nav-pill ${route.name === 'studio-hygiene' ? 'active' : ''}`}
-                >
-                  <IconClean size={14} />
-                  <span>Hygiene</span>
-                  {trashCount > 0 && <span className="nav-badge mono tabular">{trashCount}</span>}
-                </Link>
-                <Link
-                  to="/studio/triage"
-                  className={`nav-pill ${route.name === 'studio-triage' ? 'active' : ''}`}
+              <UiMenu>
+                <UiMenuTrigger
+                  className={`nav-pill nav-menu-trigger ${isStudioActive ? 'active' : ''}`}
+                  data-nav-group="studio"
+                  aria-label="Owner Studio menu"
                 >
                   <IconSpark size={14} />
-                  <span>Triage</span>
-                </Link>
-                <Link
-                  to="/studio/agents"
-                  className={`nav-pill ${route.name === 'studio-agents' ? 'active' : ''}`}
-                >
-                  <IconBot size={14} />
-                  <span>Agents</span>
-                </Link>
-                <Link
-                  to="/studio/conflicts"
-                  className={`nav-pill ${route.name === 'studio-conflicts' ? 'active' : ''}`}
-                >
-                  <IconAlert size={14} />
-                  <span>Conflicts</span>
-                </Link>
-              </>
+                  <span>Studio</span>
+                  {studioSubLabel && (
+                    <span className="nav-active-sub" aria-hidden="true">
+                      <span className="nav-active-dot" />
+                      <span>{studioSubLabel}</span>
+                    </span>
+                  )}
+                  {studioTotalCount > 0 && (
+                    <span
+                      className="nav-badge mono tabular"
+                      data-studio-badge="total"
+                      title={`${studioTotalCount} active Studio item${studioTotalCount === 1 ? '' : 's'}`}
+                    >
+                      {studioTotalCount}
+                    </span>
+                  )}
+                  <IconChevronDown size={12} className="nav-chevron" />
+                </UiMenuTrigger>
+                <UiMenuContent align="start" side="bottom" className="nav-dropdown-menu nav-studio-menu">
+                  <UiMenuGroup>
+                    <UiMenuGroupLabel>Owner Studio</UiMenuGroupLabel>
+                    <UiMenuItem
+                      value="studio-hygiene"
+                      label="Vault Hygiene & Trash"
+                      active={route.name === 'studio-hygiene'}
+                      onSelect={() => navigate('/studio/hygiene')}
+                    >
+                      <UiMenuItemIcon>
+                        <IconClean size={14} />
+                      </UiMenuItemIcon>
+                      <span className="ui-menu-item-label">Vault Hygiene &amp; Trash</span>
+                      {trashCount > 0 && (
+                        <span className="ui-menu-badge mono tabular">{trashCount}</span>
+                      )}
+                    </UiMenuItem>
+                    <UiMenuItem
+                      value="studio-triage"
+                      label="Jev Triage"
+                      active={route.name === 'studio-triage'}
+                      onSelect={() => navigate('/studio/triage')}
+                    >
+                      <UiMenuItemIcon>
+                        <IconSpark size={14} />
+                      </UiMenuItemIcon>
+                      <span className="ui-menu-item-label">Jev Triage</span>
+                      {studioCounts.triage_pending > 0 && (
+                        <span className="ui-menu-badge is-accent mono tabular">
+                          {studioCounts.triage_pending}
+                        </span>
+                      )}
+                    </UiMenuItem>
+                    <UiMenuItem
+                      value="studio-agents"
+                      label="Agent Memory"
+                      active={route.name === 'studio-agents'}
+                      onSelect={() => navigate('/studio/agents')}
+                    >
+                      <UiMenuItemIcon>
+                        <IconBot size={14} />
+                      </UiMenuItemIcon>
+                      <span className="ui-menu-item-label">Agent Memory</span>
+                      {studioCounts.proposals_open > 0 && (
+                        <span className="ui-menu-badge is-warn mono tabular">
+                          {studioCounts.proposals_open}
+                        </span>
+                      )}
+                    </UiMenuItem>
+                    <UiMenuItem
+                      value="studio-conflicts"
+                      label="Conflict Forks"
+                      active={route.name === 'studio-conflicts'}
+                      onSelect={() => navigate('/studio/conflicts')}
+                    >
+                      <UiMenuItemIcon>
+                        <IconAlert size={14} />
+                      </UiMenuItemIcon>
+                      <span className="ui-menu-item-label">Conflict Forks</span>
+                      {studioCounts.conflicts_open > 0 && (
+                        <span className="ui-menu-badge is-danger mono tabular">
+                          {studioCounts.conflicts_open}
+                        </span>
+                      )}
+                    </UiMenuItem>
+                  </UiMenuGroup>
+                </UiMenuContent>
+              </UiMenu>
             )}
           </nav>
         </div>
@@ -596,15 +741,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </UiButton>
           </UiTooltip>
 
-          <UiPopover>
-            <UiPopoverTrigger
+          <UiMenu>
+            <UiMenuTrigger
               className="btn btn-sm btn-accent"
               aria-label="Owner account and security menu"
+              data-nav-group="account"
             >
               <IconShield size={13} />
               <span>Security</span>
-            </UiPopoverTrigger>
-            <UiPopoverContent align="end" side="bottom" className="account-popover">
+              <IconChevronDown size={11} className="nav-chevron" />
+            </UiMenuTrigger>
+            <UiMenuContent align="end" side="bottom" className="account-menu">
               <div className="account-popover-head">
                 <div className="eyebrow" style={{ marginBottom: 2 }}>
                   Owner Vault Session
@@ -620,24 +767,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   {auth.auth_method || 'session'}
                 </div>
               </div>
-              <div className="account-popover-actions">
-                <UiPopoverClose
-                  className="account-popover-item"
-                  onClick={() => setSecurityModalOpen(true)}
-                >
+              <UiMenuSeparator />
+              <UiMenuItem
+                value="security"
+                label="Security & Passkeys"
+                onSelect={() => setSecurityModalOpen(true)}
+              >
+                <UiMenuItemIcon>
                   <IconFingerprint size={14} />
-                  <span>Security &amp; Passkeys</span>
-                </UiPopoverClose>
-                <UiPopoverClose
-                  className="account-popover-item is-danger"
-                  onClick={() => void handleQuickLogout()}
-                >
+                </UiMenuItemIcon>
+                <span className="ui-menu-item-label">Security &amp; Passkeys</span>
+              </UiMenuItem>
+              <UiMenuSeparator />
+              <UiMenuItem
+                value="logout"
+                label="Sign Out & Lock Vault"
+                destructive
+                onSelect={() => void handleQuickLogout()}
+              >
+                <UiMenuItemIcon>
                   <IconLogOut size={14} />
-                  <span>Sign Out &amp; Lock Vault</span>
-                </UiPopoverClose>
-              </div>
-            </UiPopoverContent>
-          </UiPopover>
+                </UiMenuItemIcon>
+                <span className="ui-menu-item-label">Sign Out &amp; Lock Vault</span>
+              </UiMenuItem>
+            </UiMenuContent>
+          </UiMenu>
         </div>
       </header>
 
@@ -984,7 +1138,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             setChildSelection({ kind: 'recents' });
             setChildPaneOpen(false);
           }
-          if (route.name === 'note' || route.name === 'canvas') {
+          if ((route.name === 'note' || route.name === 'canvas') && res) {
             const activeSlug = route.slug;
             const trashedMatched = res.trashed_items.some((item) => {
               const fileBase = (item.original_rel_path.split('/').pop() || '').replace(

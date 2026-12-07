@@ -11,8 +11,8 @@ import type {
   JsonCanvasNode,
   JsonCanvasSide,
 } from '@/types/brain';
-import { DitherSkeleton } from '@/components/DitherSurface';
-import { UiButton, UiTooltip } from '@/components/ui';
+import { StageCanvasLoader } from '@/components/Skeletons';
+import { UiButton, UiSelect, UiTooltip, type UiSelectOption } from '@/components/ui';
 import { IconFile, IconMaximize, IconMinus, IconPlus } from '@/components/Icons';
 
 const PRESET_CANVAS_COLORS: Record<string, string> = {
@@ -205,6 +205,10 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
 
   const groups = useMemo(() => (doc?.nodes ?? []).filter((n) => n.type === 'group'), [doc]);
   const cards = useMemo(() => (doc?.nodes ?? []).filter((n) => n.type !== 'group'), [doc]);
+  const canvasOptions = useMemo<UiSelectOption<string>[]>(
+    () => canvases.map((c) => ({ value: c.slug, label: c.title })),
+    [canvases],
+  );
   const zoomPct = Math.round(cam.scale * 100);
 
   const renderEdge = (edge: JsonCanvasEdge) => {
@@ -270,20 +274,16 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {canvases.length > 0 && (
-            <select
-              className="input-field"
-              style={{ width: 210, height: 28, padding: '0 8px', fontSize: 12 }}
+          {canvasOptions.length > 0 && (
+            <UiSelect
+              size="sm"
+              className="stage-select-lg"
               value={slug}
-              onChange={(e) => navigate(`/canvas/${encodeURIComponent(e.target.value)}`)}
+              onValueChange={(nextSlug) => navigate(`/canvas/${encodeURIComponent(nextSlug)}`)}
+              options={canvasOptions}
+              align="end"
               aria-label="Select canvas file"
-            >
-              {canvases.map((c) => (
-                <option key={c.slug} value={c.slug}>
-                  {c.title}
-                </option>
-              ))}
-            </select>
+            />
           )}
 
           <div className="zoom-toolbar" role="group" aria-label="Canvas zoom controls">
@@ -344,11 +344,11 @@ export default function CanvasViewerPage({ slug }: { slug: string }) {
         }}
       >
         {loading && !doc ? (
-          <div className="empty-state" style={{ position: 'relative', zIndex: 2, maxWidth: 340, margin: '48px auto' }}>
-            <DitherSkeleton height={14} width="65%" />
-            <div style={{ height: 10 }} />
-            <DitherSkeleton height={10} width="85%" />
-          </div>
+          <StageCanvasLoader
+            variant="canvas"
+            label="Loading JSON Canvas…"
+            subtitle="Laying out cards, groups & Bezier edges"
+          />
         ) : error ? (
           <div className="empty-state" style={{ position: 'relative', zIndex: 2 }}>
             <div style={{ fontWeight: 600, marginBottom: 6 }}>Unable to load canvas</div>

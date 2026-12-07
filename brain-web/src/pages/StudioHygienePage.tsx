@@ -10,18 +10,24 @@ import type {
   HygieneScanReport,
   TrashedItem,
 } from '@/types/brain';
-import { DitherSkeleton } from '@/components/DitherSurface';
 import {
+  HygieneScanProgress,
+  ShimmerBlock,
+  StudioListSkeleton,
+} from '@/components/Skeletons';
+import {
+  UiAlertDialog,
+  UiAlertDialogBackdrop,
+  UiAlertDialogClose,
+  UiAlertDialogContent,
+  UiAlertDialogDescription,
+  UiAlertDialogTitle,
   UiButton,
+  UiCheckbox,
   UiCollapsible,
   UiCollapsiblePanel,
   UiCollapsibleTrigger,
-  UiDialog,
-  UiDialogBackdrop,
-  UiDialogClose,
-  UiDialogContent,
-  UiDialogDescription,
-  UiDialogTitle,
+  UiSwitch,
   UiTabs,
   UiTabsList,
   UiTabsPanel,
@@ -111,7 +117,16 @@ function removePathsFromReport(report: HygieneScanReport, removed: Set<string>):
 }
 
 export default function StudioHygienePage() {
-  const { auth, dataVersion, pushToast, bumpDataVersion, refreshTrashCount } = useBrain();
+  const {
+    auth,
+    dataVersion,
+    pushToast,
+    dismissToast,
+    bumpDataVersion,
+    refreshTrashCount,
+    setTrashCount,
+    optimisticRemove,
+  } = useBrain();
   const { search } = useRouter();
 
   const initialTab = new URLSearchParams(search).get('tab') === 'trash' ? 'trash' : 'scanner';
@@ -123,6 +138,7 @@ export default function StudioHygienePage() {
   const [report, setReport] = useState<HygieneScanReport | null>(null);
   const [checkedPaths, setCheckedPaths] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkPendingCount, setBulkPendingCount] = useState(0);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
     sync_conflicts: true,
     empty_untitled: true,
@@ -289,50 +305,101 @@ export default function StudioHygienePage() {
     });
   };
 
-  const handleBulkTrash = async () => {
+  const handleBulkTrash = () => {
     const paths = Array.from(checkedPaths);
     if (paths.length === 0 || bulkBusy) return;
+
+    // 0 ms optimistic prune of scanner report, selection & BrainContext
+    const prevReport = report;
+    const prevChecked = new Set(checkedPaths);
+    const prevPreview = previewReq;
+    const pathSet = new Set(paths);
+
     setBulkBusy(true);
-    try {
-      const res = await brainApi.bulkTrash(paths, 'hygiene_scanner');
-      const trashedSet = new Set(
-        res.trashed_items.length > 0
-          ? res.trashed_items.map((t) => t.original_rel_path)
-          : paths.filter((p) => !res.failed.some((f) => f.path === p)),
-      );
-      setReport((prev) => (prev ? removePathsFromReport(prev, trashedSet) : prev));
-      setCheckedPaths((prev) => {
-        const next = new Set(prev);
-        for (const p of trashedSet) next.delete(p);
-        return next;
-      });
-      if (previewReq && trashedSet.has(previewReq.candidate.path)) {
-        setPreviewReq(null);
-      }
-      bumpDataVersion();
-      void refreshTrashCount();
-      void loadTrash();
-      pushToast({
-        kind: res.failed.length > 0 ? 'warn' : 'success',
-        title: `Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`,
-        detail:
-          res.failed.length > 0
-            ? `${res.failed.length} failed · recoverable for 30 days in Trash Bin.`
-            : 'Synced delete deltas across devices · recoverable for 30 days.',
-        action: {
-          label: 'View Trash Bin',
-          onClick: () => setActiveTab('trash'),
-        },
-      });
-    } catch (err) {
-      pushToast({
-        kind: 'error',
-        title: 'Bulk trash failed',
-        detail: err instanceof Error ? err.message : 'Unable to trash selected files',
-      });
-    } finally {
-      setBulkBusy(false);
+    setBulkPendingCount(paths.length);
+    setReport((prev) => (prev ? removePathsFromReport(prev, pathSet) : prev));
+    setCheckedPaths(new Set());
+    if (previewReq && pathSet.has(previewReq.candidate.path)) {
+      setPreviewReq(null);
     }
+    const rollback = optimisticRemove({ paths });
+
+    const count = paths.length;
+    const bulkPromise = brainApi.bulkTrash(paths, 'hygiene_scanner');
+    const toastId = pushToast({
+      kind: 'success',
+      title: `Moved ${count} item${count === 1 ? '' : 's'} to Trash`,
+      detail: 'Synced delete deltas across devices · recoverable for 30 days.',
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await bulkPromise;
+            const ids = res.trashed_items.map((t) => t.id).filter(Boolean);
+            if (ids.length === 0) {
+              setActiveTab('trash');
+              return;
+            }
+            if (ids.length === 1) {
+              const restored = await brainApi.restoreTrashedItem(ids[0]);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            } else {
+              const restored = await brainApi.bulkRestoreTrash(ids);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            }
+            bumpDataVersion();
+            void refreshTrashCount();
+            void loadTrash();
+            pushToast({
+              kind: 'success',
+              title: `Restored ${ids.length} item${ids.length === 1 ? '' : 's'}`,
+              detail: 'Returned to active vault.',
+            });
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Undo failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore files',
+            });
+          }
+        },
+      },
+    });
+
+    void bulkPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+        void loadTrash();
+        if (res.failed.length > 0) {
+          pushToast({
+            kind: 'warn',
+            title: `${res.failed.length} file${res.failed.length === 1 ? '' : 's'} failed to trash`,
+            detail: res.failed[0]?.error || 'Check vault permissions.',
+          });
+        }
+      })
+      .catch((err) => {
+        rollback();
+        setReport(prevReport);
+        setCheckedPaths(prevChecked);
+        setPreviewReq(prevPreview);
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: 'Bulk trash failed',
+          detail: err instanceof Error ? err.message : 'Unable to trash selected files — restored.',
+        });
+      })
+      .finally(() => {
+        setBulkBusy(false);
+        setBulkPendingCount(0);
+      });
   };
 
   const handleRestore = async (item: TrashedItem) => {
@@ -446,11 +513,10 @@ export default function StudioHygienePage() {
               KEEP
             </span>
           ) : (
-            <input
-              type="checkbox"
+            <UiCheckbox
               className="hygiene-checkbox"
               checked={isChecked}
-              onChange={() => toggleCandidate(c.path)}
+              onCheckedChange={() => toggleCandidate(c.path)}
               aria-label={`Select ${c.path} for trash`}
             />
           )}
@@ -528,6 +594,7 @@ export default function StudioHygienePage() {
     const selectablePaths = items.map((i) => i.path);
     const selectedInGroup = selectablePaths.filter((p) => checkedPaths.has(p)).length;
     const allSelected = selectablePaths.length > 0 && selectedInGroup === selectablePaths.length;
+    const someSelected = selectedInGroup > 0 && !allSelected;
     const isOpen = openGroups[id] ?? true;
 
     return (
@@ -540,12 +607,11 @@ export default function StudioHygienePage() {
       >
         <div className="hygiene-group-head">
           <div className="hygiene-group-left">
-            <input
-              type="checkbox"
+            <UiCheckbox
               className="hygiene-checkbox"
-              checked={allSelected}
+              checked={allSelected ? true : someSelected ? 'indeterminate' : false}
               disabled={selectablePaths.length === 0}
-              onChange={() => toggleGroupSelection(selectablePaths)}
+              onCheckedChange={() => toggleGroupSelection(selectablePaths)}
               aria-label={`Select all in ${title}`}
             />
             <UiCollapsibleTrigger className="hygiene-group-trigger">
@@ -587,6 +653,7 @@ export default function StudioHygienePage() {
     );
     const selectedInGroup = redundantPaths.filter((p) => checkedPaths.has(p)).length;
     const allSelected = redundantPaths.length > 0 && selectedInGroup === redundantPaths.length;
+    const someSelected = selectedInGroup > 0 && !allSelected;
     const isOpen = openGroups.duplicates ?? true;
 
     return (
@@ -598,12 +665,11 @@ export default function StudioHygienePage() {
       >
         <div className="hygiene-group-head">
           <div className="hygiene-group-left">
-            <input
-              type="checkbox"
+            <UiCheckbox
               className="hygiene-checkbox"
-              checked={allSelected}
+              checked={allSelected ? true : someSelected ? 'indeterminate' : false}
               disabled={redundantPaths.length === 0}
-              onChange={() => toggleGroupSelection(redundantPaths)}
+              onCheckedChange={() => toggleGroupSelection(redundantPaths)}
               aria-label="Select all redundant duplicates"
             />
             <UiCollapsibleTrigger className="hygiene-group-trigger">
@@ -711,16 +777,19 @@ export default function StudioHygienePage() {
                 <span>{scanning ? 'Scanning Vault...' : 'Run Trash Scan'}</span>
               </UiButton>
 
-              <label className="hygiene-jev-toggle">
-                <input
-                  type="checkbox"
+              <div className="hygiene-jev-toggle">
+                <UiSwitch
+                  id="hygiene-include-jev"
                   checked={includeJev}
-                  onChange={(e) => setIncludeJev(e.target.checked)}
+                  onCheckedChange={setIncludeJev}
                   disabled={scanning}
+                  aria-label="Include Jev AI scoring"
                 />
-                <IconSpark size={13} />
-                <span>Include Jev AI</span>
-              </label>
+                <label htmlFor="hygiene-include-jev" className="hygiene-jev-label">
+                  <IconSpark size={13} />
+                  <span>Include Jev AI</span>
+                </label>
+              </div>
             </div>
 
             {report && (
@@ -759,12 +828,13 @@ export default function StudioHygienePage() {
             </div>
           )}
 
+          {scanning && <HygieneScanProgress mode="scan" includeJev={includeJev} />}
+          {bulkBusy && !scanning && (
+            <HygieneScanProgress mode="trash" itemCount={bulkPendingCount} />
+          )}
+
           {scanning && !report ? (
-            <div className="panel" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <DitherSkeleton height={16} width="38%" />
-              <DitherSkeleton height={54} width="100%" />
-              <DitherSkeleton height={54} width="100%" />
-            </div>
+            <StudioListSkeleton rows={5} />
           ) : !report ? (
             <div className="panel empty-state">
               <IconClean size={24} />
@@ -833,7 +903,7 @@ export default function StudioHygienePage() {
                 <UiButton
                   variant="danger"
                   disabled={checkedPaths.size === 0 || bulkBusy}
-                  onClick={() => void handleBulkTrash()}
+                  onClick={handleBulkTrash}
                   data-action="move-selected-to-trash"
                 >
                   {bulkBusy ? <IconLoader size={13} /> : <IconTrash size={13} />}
@@ -876,10 +946,7 @@ export default function StudioHygienePage() {
           </div>
 
           {trashLoading ? (
-            <div className="panel" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <DitherSkeleton height={16} width="44%" />
-              <DitherSkeleton height={44} width="100%" />
-            </div>
+            <StudioListSkeleton rows={5} />
           ) : trashItems.length === 0 ? (
             <div className="panel empty-state">
               <IconCheck size={22} />
@@ -971,8 +1038,8 @@ export default function StudioHygienePage() {
           <div className="hygiene-preview-body">
             {previewLoading ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <DitherSkeleton height={14} width="60%" />
-                <DitherSkeleton height={160} width="100%" />
+                <ShimmerBlock height={14} width="60%" />
+                <ShimmerBlock height={160} width="100%" radius={6} />
               </div>
             ) : previewError ? (
               <div className="lock-inline-notice is-error" role="alert">
@@ -1029,15 +1096,18 @@ export default function StudioHygienePage() {
 
           {!previewReq.candidate.recommended_keep && (
             <div className="hygiene-preview-foot">
-              <label className="hygiene-preview-check-label">
-                <input
-                  type="checkbox"
+              <div className="hygiene-preview-check-label">
+                <UiCheckbox
+                  id="hygiene-preview-include"
                   className="hygiene-checkbox"
                   checked={checkedPaths.has(previewReq.candidate.path)}
-                  onChange={() => toggleCandidate(previewReq.candidate.path)}
+                  onCheckedChange={() => toggleCandidate(previewReq.candidate.path)}
+                  aria-label="Include in Trash batch"
                 />
-                <span>Include in Trash batch</span>
-              </label>
+                <label htmlFor="hygiene-preview-include" style={{ cursor: 'pointer' }}>
+                  Include in Trash batch
+                </label>
+              </div>
               <UiButton size="sm" onClick={() => setPreviewReq(null)}>
                 Done
               </UiButton>
@@ -1047,28 +1117,28 @@ export default function StudioHygienePage() {
       )}
 
       {/* Confirm Single Permanent Purge */}
-      <UiDialog
+      <UiAlertDialog
         open={Boolean(purgeTarget)}
         onOpenChange={(open) => {
           if (!open) setPurgeTarget(null);
         }}
       >
-        <UiDialogBackdrop />
-        <UiDialogContent className="crud-dialog crud-dialog-compact">
+        <UiAlertDialogBackdrop />
+        <UiAlertDialogContent className="crud-dialog crud-dialog-compact">
           <div className="panel-head">
             <div>
-              <UiDialogTitle className="panel-title crud-dialog-title">
+              <UiAlertDialogTitle className="panel-title crud-dialog-title">
                 <IconTrash size={14} />
                 <span>Permanently Purge File</span>
-              </UiDialogTitle>
-              <UiDialogDescription className="crud-dialog-desc">
+              </UiAlertDialogTitle>
+              <UiAlertDialogDescription className="crud-dialog-desc">
                 Deletes the quarantined file from <code className="mono">_system/_trash/</code>{' '}
                 permanently. This cannot be undone from the Trash Bin.
-              </UiDialogDescription>
+              </UiAlertDialogDescription>
             </div>
-            <UiDialogClose className="icon-btn" aria-label="Close purge modal">
+            <UiAlertDialogClose className="icon-btn" aria-label="Close purge modal">
               <IconX size={14} />
-            </UiDialogClose>
+            </UiAlertDialogClose>
           </div>
           {purgeTarget && (
             <div className="crud-dialog-body">
@@ -1079,7 +1149,7 @@ export default function StudioHygienePage() {
                 </div>
               </div>
               <div className="crud-dialog-footer">
-                <UiDialogClose className="btn">Cancel</UiDialogClose>
+                <UiAlertDialogClose className="btn">Cancel</UiAlertDialogClose>
                 <UiButton
                   variant="danger"
                   disabled={busyTrashId === purgeTarget.id}
@@ -1091,28 +1161,28 @@ export default function StudioHygienePage() {
               </div>
             </div>
           )}
-        </UiDialogContent>
-      </UiDialog>
+        </UiAlertDialogContent>
+      </UiAlertDialog>
 
       {/* Confirm Empty Trash */}
-      <UiDialog open={emptyDialogOpen} onOpenChange={setEmptyDialogOpen}>
-        <UiDialogBackdrop />
-        <UiDialogContent className="crud-dialog crud-dialog-compact">
+      <UiAlertDialog open={emptyDialogOpen} onOpenChange={setEmptyDialogOpen}>
+        <UiAlertDialogBackdrop />
+        <UiAlertDialogContent className="crud-dialog crud-dialog-compact">
           <div className="panel-head">
             <div>
-              <UiDialogTitle className="panel-title crud-dialog-title">
+              <UiAlertDialogTitle className="panel-title crud-dialog-title">
                 <IconAlert size={14} />
                 <span>Empty Trash Bin?</span>
-              </UiDialogTitle>
-              <UiDialogDescription className="crud-dialog-desc">
+              </UiAlertDialogTitle>
+              <UiAlertDialogDescription className="crud-dialog-desc">
                 Permanently deletes all {trashItems.length} file
                 {trashItems.length === 1 ? '' : 's'} ({formatBytes(trashTotalBytes)}) from{' '}
                 <code className="mono">_system/_trash/</code>.
-              </UiDialogDescription>
+              </UiAlertDialogDescription>
             </div>
-            <UiDialogClose className="icon-btn" aria-label="Close empty trash confirmation">
+            <UiAlertDialogClose className="icon-btn" aria-label="Close empty trash confirmation">
               <IconX size={14} />
-            </UiDialogClose>
+            </UiAlertDialogClose>
           </div>
           <div className="crud-dialog-body">
             <div className="lock-inline-notice is-error">
@@ -1123,7 +1193,7 @@ export default function StudioHygienePage() {
               </span>
             </div>
             <div className="crud-dialog-footer">
-              <UiDialogClose className="btn">Cancel</UiDialogClose>
+              <UiAlertDialogClose className="btn">Cancel</UiAlertDialogClose>
               <UiButton
                 variant="danger"
                 disabled={emptyBusy}
@@ -1134,8 +1204,8 @@ export default function StudioHygienePage() {
               </UiButton>
             </div>
           </div>
-        </UiDialogContent>
-      </UiDialog>
+        </UiAlertDialogContent>
+      </UiAlertDialog>
     </div>
   );
 }

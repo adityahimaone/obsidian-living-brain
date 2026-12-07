@@ -6,6 +6,12 @@ import { useRouter } from '@/lib/router';
 import type { FolderNode, FolderRenameResponse, FolderTrashResponse } from '@/types/brain';
 import { CreateNoteDialog } from './NoteActionModals';
 import {
+  UiAlertDialog,
+  UiAlertDialogBackdrop,
+  UiAlertDialogClose,
+  UiAlertDialogContent,
+  UiAlertDialogDescription,
+  UiAlertDialogTitle,
   UiButton,
   UiDialog,
   UiDialogBackdrop,
@@ -105,15 +111,18 @@ export function FolderContextMenu({
   onClose: () => void;
   onOpenFolder: (folderPath: string) => void;
   onFolderRenamed?: (oldPath: string, newPath: string, res: FolderRenameResponse) => void;
-  onFolderTrashed?: (folderPath: string, res: FolderTrashResponse) => void;
+  onFolderTrashed?: (folderPath: string, res?: FolderTrashResponse) => void;
 }) {
   const {
     auth,
     refreshTree,
     refreshFolders,
     refreshTrashCount,
+    setTrashCount,
+    optimisticRemove,
     bumpDataVersion,
     pushToast,
+    dismissToast,
   } = useBrain();
   const { navigate } = useRouter();
 
@@ -133,7 +142,6 @@ export function FolderContextMenu({
   const [renameError, setRenameError] = useState<string | null>(null);
 
   // Trash dialog state
-  const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState<string | null>(null);
 
   // Recalculate viewport-clamped position when target changes or menu mounts
@@ -270,34 +278,78 @@ export function FolderContextMenu({
     }
   };
 
-  const handleConfirmTrash = async () => {
-    if (!trashTarget || trashBusy) return;
-    setTrashBusy(true);
+  const handleConfirmTrash = () => {
+    if (!trashTarget) return;
+    const { path: folderPath, name: folderName, fileCount } = trashTarget;
+    const fileLabel = `${fileCount} ${fileCount === 1 ? 'file' : 'files'}`;
+
+    // 0 ms optimistic pipeline: dismiss dialog, prune BrainContext & UI immediately
+    setTrashTarget(null);
     setTrashError(null);
-    try {
-      const res = await brainApi.trashFolder(trashTarget.path);
-      const folderPath = trashTarget.path;
-      const folderName = trashTarget.name;
-      const count = res.trashed_count;
-      setTrashTarget(null);
-      bumpDataVersion();
-      await Promise.allSettled([refreshTree(), refreshFolders(), refreshTrashCount()]);
-      onFolderTrashed?.(folderPath, res);
-      const fileLabel = `${count} ${count === 1 ? 'file' : 'files'}`;
-      pushToast({
-        kind: 'info',
-        title: `Moved folder "${folderName}" (${fileLabel}) to Trash`,
-        detail: 'Recoverable for 30 days in Trash Bin.',
-        action: {
-          label: 'Open Trash Bin',
-          onClick: () => navigate('/studio/hygiene?tab=trash'),
+    const rollback = optimisticRemove({ folderPath });
+    onFolderTrashed?.(folderPath);
+
+    const trashPromise = brainApi.trashFolder(folderPath);
+
+    const toastId = pushToast({
+      kind: 'info',
+      title: `Moved folder "${folderName}" (${fileLabel}) to Trash`,
+      detail: 'Recoverable for 30 days in Trash Bin.',
+      action: {
+        label: 'Undo',
+        onClick: async () => {
+          try {
+            const res = await trashPromise;
+            const ids = res.trashed_items.map((item) => item.id).filter(Boolean);
+            if (ids.length === 0) {
+              navigate('/studio/hygiene?tab=trash');
+              return;
+            }
+            if (ids.length === 1) {
+              const restored = await brainApi.restoreTrashedItem(ids[0]);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            } else {
+              const restored = await brainApi.bulkRestoreTrash(ids);
+              if (typeof restored.trash_count === 'number') {
+                setTrashCount(restored.trash_count);
+              }
+            }
+            bumpDataVersion();
+            void refreshTrashCount();
+            pushToast({
+              kind: 'success',
+              title: `Restored folder "${folderName}"`,
+              detail: `${ids.length} ${ids.length === 1 ? 'file' : 'files'} restored to active vault.`,
+            });
+          } catch (err) {
+            pushToast({
+              kind: 'error',
+              title: 'Undo failed',
+              detail: err instanceof Error ? err.message : 'Unable to restore trashed folder',
+            });
+          }
         },
+      },
+    });
+
+    void trashPromise
+      .then((res) => {
+        if (typeof res.trash_count === 'number') {
+          setTrashCount(res.trash_count);
+        }
+        onFolderTrashed?.(folderPath, res);
+      })
+      .catch((err) => {
+        rollback();
+        dismissToast(toastId);
+        pushToast({
+          kind: 'error',
+          title: `Failed to trash "${folderName}"`,
+          detail: err instanceof Error ? err.message : 'Server rejected folder trash — restored view.',
+        });
       });
-    } catch (err) {
-      setTrashError(err instanceof Error ? err.message : 'Unable to move folder to Trash');
-    } finally {
-      setTrashBusy(false);
-    }
   };
 
   const fileCountLabel = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
@@ -484,28 +536,28 @@ export function FolderContextMenu({
             </UiDialogContent>
           </UiDialog>
 
-          <UiDialog
+          <UiAlertDialog
             open={Boolean(trashTarget)}
             onOpenChange={(open) => {
-              if (!open && !trashBusy) setTrashTarget(null);
+              if (!open) setTrashTarget(null);
             }}
           >
-            <UiDialogBackdrop />
-            <UiDialogContent className="crud-dialog crud-dialog-compact">
+            <UiAlertDialogBackdrop />
+            <UiAlertDialogContent className="crud-dialog crud-dialog-compact">
               <div className="panel-head">
                 <div>
-                  <UiDialogTitle className="panel-title crud-dialog-title">
+                  <UiAlertDialogTitle className="panel-title crud-dialog-title">
                     <IconTrash size={14} />
                     <span>Move Folder to Trash</span>
-                  </UiDialogTitle>
-                  <UiDialogDescription className="crud-dialog-desc">
+                  </UiAlertDialogTitle>
+                  <UiAlertDialogDescription className="crud-dialog-desc">
                     Soft-deletes all files in this folder into{' '}
                     <code className="mono">_system/_trash/</code> and syncs removal across devices.
-                  </UiDialogDescription>
+                  </UiAlertDialogDescription>
                 </div>
-                <UiDialogClose className="icon-btn" aria-label="Close trash folder confirmation">
+                <UiAlertDialogClose className="icon-btn" aria-label="Close trash folder confirmation">
                   <IconX size={14} />
-                </UiDialogClose>
+                </UiAlertDialogClose>
               </div>
 
               {trashTarget && (
@@ -529,8 +581,8 @@ export function FolderContextMenu({
                   <div className="lock-inline-notice is-info" role="status">
                     <IconShield size={14} className="lock-notice-icon" />
                     <span>
-                      <strong>Recoverable for 30 days in Trash Bin.</strong> You can restore any
-                      trashed file anytime from Vault Hygiene &amp; Trash.
+                      <strong>Recoverable for 30 days in Trash Bin.</strong> Instant Undo appears as
+                      soon as you confirm.
                     </span>
                   </div>
 
@@ -542,28 +594,23 @@ export function FolderContextMenu({
                   )}
 
                   <div className="crud-dialog-footer">
-                    <UiDialogClose className="btn" disabled={trashBusy}>
+                    <UiAlertDialogClose className="btn">
                       Cancel
-                    </UiDialogClose>
+                    </UiAlertDialogClose>
                     <UiButton
                       type="button"
                       variant="danger"
-                      disabled={trashBusy}
                       data-confirm-folder-trash="true"
-                      onClick={() => void handleConfirmTrash()}
+                      onClick={handleConfirmTrash}
                     >
-                      {trashBusy ? <IconLoader size={13} /> : <IconTrash size={13} />}
-                      <span>
-                        {trashBusy
-                          ? 'Moving to Trash...'
-                          : `Move to Trash (${fileCountLabel(trashTarget.fileCount)})`}
-                      </span>
+                      <IconTrash size={13} />
+                      <span>{`Move to Trash (${fileCountLabel(trashTarget.fileCount)})`}</span>
                     </UiButton>
                   </div>
                 </div>
               )}
-            </UiDialogContent>
-          </UiDialog>
+            </UiAlertDialogContent>
+          </UiAlertDialog>
         </>
       )}
     </>

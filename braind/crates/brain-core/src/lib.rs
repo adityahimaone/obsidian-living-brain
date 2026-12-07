@@ -11,8 +11,9 @@ pub mod tree;
 
 pub use config::{AgentConfig, BrainConfig};
 pub use db::{
-    AccessScope, BrainDb, DeviceSyncStatus, DeviceSyncUpsert, SearchMode, SearchQuery,
-    TailscalePeerUpsert, TrashedItemRecord,
+    AccessScope, BrainDb, DeviceSyncStatus, DeviceSyncUpsert, IndexedNoteMeta,
+    RestoreBatchDbEntry, SearchMode, SearchQuery, SoftDeleteBatchDbEntry, TailscalePeerUpsert,
+    TrashedItemRecord,
 };
 pub use domain::{
     Actor, DomainEvent,
@@ -28,6 +29,7 @@ pub use hygiene::{
 };
 pub use jev::{JevClient, JevDecision, JevFeedbackEntry, JevHygieneScore, JevJudgment};
 pub use sync_store::{
+    BulkRestoreFailure, BulkRestoreOutcome, BulkTrashFailure, BulkTrashOutcome,
     FolderRenameOutcome, FolderTrashOutcome, MovedFolderFile, RenameOutcome, RestoreOutcome,
-    SoftDeleteOutcome, SyncStore, WriteOutcome, WriteRequest,
+    RestoredBatchItem, SoftDeleteOutcome, SyncStore, WriteOutcome, WriteRequest,
 };

@@ -4,6 +4,7 @@ import { brainApi } from '@/lib/api';
 import { colorForDomain, formatRelativeTime, maturityLabel } from '@/lib/format';
 import { Link } from '@/lib/router';
 import type { TriageItem } from '@/types/brain';
+import { StudioListSkeleton } from '@/components/Skeletons';
 import { IconAlert, IconCheck, IconGlobe, IconLock, IconSpark, IconX } from '@/components/Icons';
 
 export default function StudioTriagePage() {
@@ -139,7 +140,7 @@ export default function StudioTriagePage() {
       </div>
 
       {loading ? (
-        <div className="panel empty-state">Loading pending triage queue...</div>
+        <StudioListSkeleton rows={5} />
       ) : items.length === 0 ? (
         <div className="panel empty-state">
           <IconSpark size={20} />

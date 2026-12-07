@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -360,6 +360,33 @@ pub struct TrashedItemRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexedNoteMeta {
+    pub id: String,
+    pub rel_path: String,
+    pub title: String,
+    pub word_count: usize,
+    pub size_bytes: usize,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoftDeleteBatchDbEntry {
+    pub note_id: Option<String>,
+    pub trashed_item: TrashedItemRecord,
+}
+
+pub type ResolvedEdge = (String, String, i64);
+pub type NoteEdgesBatchEntry = (String, Vec<ResolvedEdge>);
+
+#[derive(Debug, Clone)]
+pub struct RestoreBatchDbEntry {
+    pub trash_id: String,
+    pub restored_rel_path: String,
+    pub content_sha256: String,
+    pub note_upsert: Option<NoteUpsert>,
+}
+
+#[derive(Debug, Clone)]
 pub struct NoteHygieneRow {
     pub id: String,
     pub rel_path: String,
@@ -664,144 +691,7 @@ impl BrainDb {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
-
-        // Remove any stale row occupying the same rel_path with a different id FIRST
-        // (e.g. reindexing a file without frontmatter `id:`), so it doesn't collide with its own slug!
-        if let Some(old_id) = tx
-            .query_row(
-                "SELECT id FROM notes WHERE rel_path = ?1 AND id != ?2",
-                params![&input.rel_path, &input.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&old_id])?;
-            tx.execute("DELETE FROM notes WHERE id = ?1", params![&old_id])?;
-        }
-
-        // Disambiguate slug if another note (at a different rel_path) already owns this slug
-        let mut slug = input.slug.clone();
-        let existing_slug_owner: Option<String> = tx
-            .query_row(
-                "SELECT id FROM notes WHERE slug = ?1",
-                params![&slug],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(owner_id) = existing_slug_owner
-            && owner_id != input.id {
-                slug = crate::domain::frontmatter::derive_full_path_slug(&input.rel_path);
-                let still_taken: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM notes WHERE slug = ?1 AND id != ?2",
-                        params![&slug, &input.id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if still_taken.is_some() {
-                    let short_id = &input.id[..input.id.len().min(8)];
-                    slug = format!("{slug}-{short_id}");
-                }
-            }
-
-        tx.execute(
-            r#"
-            INSERT INTO notes (
-                id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
-                author_type, author_id, content_sha256, sync_seq, word_count,
-                size_bytes, excerpt, frontmatter_json, rendered_html, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?18
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                rel_path         = excluded.rel_path,
-                slug             = excluded.slug,
-                title            = excluded.title,
-                security_zone    = excluded.security_zone,
-                tree_path        = excluded.tree_path,
-                note_type        = excluded.note_type,
-                maturity         = excluded.maturity,
-                author_type      = excluded.author_type,
-                author_id        = excluded.author_id,
-                content_sha256   = excluded.content_sha256,
-                sync_seq         = CASE WHEN excluded.sync_seq > 0 THEN excluded.sync_seq ELSE notes.sync_seq END,
-                word_count       = excluded.word_count,
-                size_bytes       = excluded.size_bytes,
-                excerpt          = excluded.excerpt,
-                frontmatter_json = excluded.frontmatter_json,
-                rendered_html    = excluded.rendered_html,
-                updated_at       = excluded.updated_at
-            "#,
-            params![
-                &input.id,
-                &input.rel_path,
-                &slug,
-                &input.title,
-                input.security_zone.as_str(),
-                &input.tree_path,
-                &input.note_type,
-                input.maturity,
-                &input.author_type,
-                &input.author_id,
-                &input.content_sha256,
-                input.sync_seq,
-                input.word_count as i64,
-                input.size_bytes as i64,
-                &input.excerpt,
-                &input.frontmatter_json,
-                &input.rendered_html,
-                &now
-            ],
-        )?;
-
-        // Sync multi-axis tree facets
-        tx.execute("DELETE FROM note_facets WHERE note_id = ?1", params![&input.id])?;
-        if let Some(ref primary) = input.tree_path
-            && !primary.trim().is_empty() {
-                tx.execute(
-                    "INSERT OR REPLACE INTO note_facets (note_id, tree_path, is_primary) VALUES (?1, ?2, 1)",
-                    params![&input.id, primary.trim()],
-                )?;
-            }
-        for facet in &input.tree_facets {
-            let trimmed = facet.trim();
-            if !trimmed.is_empty() && input.tree_path.as_deref() != Some(trimmed) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO note_facets (note_id, tree_path, is_primary) VALUES (?1, ?2, 0)",
-                    params![&input.id, trimmed],
-                )?;
-            }
-        }
-
-        // Sync FTS5 row
-        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&input.id])?;
-        tx.execute(
-            "INSERT INTO notes_fts (note_id, title, tags, headings, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                &input.id,
-                &input.title,
-                &input.tags_text,
-                &input.headings_text,
-                &input.body_text
-            ],
-        )?;
-
-        // Sync chunks + float vectors (falls back to compact deterministic local embedding when none provided)
-        tx.execute("DELETE FROM note_chunks WHERE note_id = ?1", params![&input.id])?;
-        for (chunk, maybe_emb) in &input.chunks {
-            let vec = match maybe_emb {
-                Some(v) if !v.is_empty() => v.clone(),
-                _ => compute_local_embedding(&format!("{} {}", chunk.heading_path, chunk.chunk_text)),
-            };
-            let blob = encode_f32_vec(&vec);
-            tx.execute(
-                "INSERT INTO note_chunks (note_id, heading_path, chunk_text, chunk_sha256, embedding) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&input.id, &chunk.heading_path, &chunk.chunk_text, &chunk.chunk_sha256, &blob],
-            )?;
-        }
-
+        upsert_note_in_tx(&tx, input, None, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -2940,6 +2830,250 @@ impl BrainDb {
         Ok(cnt.max(0) as usize)
     }
 
+    /// Bulk-lookup indexed note metadata (`rel_path -> IndexedNoteMeta`) in chunked SQL queries
+    /// (single query for <=500 paths, avoiding N+1 lookups and redundant disk hashing on soft-delete).
+    pub fn lookup_indexed_notes_meta(
+        &self,
+        rel_paths: &[String],
+    ) -> BrainResult<HashMap<String, IndexedNoteMeta>> {
+        if rel_paths.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut out = HashMap::with_capacity(rel_paths.len());
+        for chunk in rel_paths.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, rel_path, title, word_count, size_bytes, content_sha256
+                 FROM notes
+                 WHERE rel_path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                Ok(IndexedNoteMeta {
+                    id: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    title: r.get(2)?,
+                    word_count: r.get::<_, i64>(3)?.max(0) as usize,
+                    size_bytes: r.get::<_, i64>(4)?.max(0) as usize,
+                    content_sha256: r.get(5)?,
+                })
+            })?;
+            for row in rows {
+                let meta = row?;
+                out.insert(meta.rel_path.clone(), meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute an entire batch of soft-deletes in ONE SQLite `BEGIN IMMEDIATE ... COMMIT` transaction:
+    /// purges `notes_fts`, `note_facets`, `edges`, `note_chunks`, `triage_queue`, `staged_proposals`,
+    /// and `notes`, inserts all `trashed_items` rows, and appends all `sync_log` `'delete'` entries.
+    pub fn apply_soft_delete_batch(
+        &self,
+        entries: &[SoftDeleteBatchDbEntry],
+        actor: &str,
+    ) -> BrainResult<Vec<i64>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        for entry in entries {
+            if crate::domain::zone::ZoneGatekeeper::is_trash_path(
+                &entry.trashed_item.original_rel_path,
+            ) {
+                return Err(BrainError::InvalidPath(format!(
+                    "refusing to log trash path in sync_log: {}",
+                    entry.trashed_item.original_rel_path
+                )));
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut sync_seqs = Vec::with_capacity(entries.len());
+
+        {
+            let mut stmt_find_note =
+                tx.prepare_cached("SELECT id FROM notes WHERE rel_path = ?1")?;
+            let mut stmt_del_fts =
+                tx.prepare_cached("DELETE FROM notes_fts WHERE note_id = ?1")?;
+            let mut stmt_del_facets =
+                tx.prepare_cached("DELETE FROM note_facets WHERE note_id = ?1")?;
+            let mut stmt_del_edges =
+                tx.prepare_cached("DELETE FROM edges WHERE source_id = ?1 OR target_id = ?1")?;
+            let mut stmt_del_chunks =
+                tx.prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?;
+            let mut stmt_del_triage =
+                tx.prepare_cached("DELETE FROM triage_queue WHERE note_id = ?1")?;
+            let mut stmt_del_proposals =
+                tx.prepare_cached("DELETE FROM staged_proposals WHERE target_note_id = ?1")?;
+            let mut stmt_del_note = tx.prepare_cached("DELETE FROM notes WHERE id = ?1")?;
+            let mut stmt_ins_trash = tx.prepare_cached(
+                r#"
+                INSERT INTO trashed_items (
+                    id, original_rel_path, trash_rel_path, title, reason,
+                    size_bytes, word_count, content_sha256, deleted_at, expires_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+            )?;
+            let mut stmt_ins_sync = tx.prepare_cached(
+                "INSERT INTO sync_log (rel_path, op, old_path, content_sha256, actor, created_at)
+                 VALUES (?1, 'delete', NULL, NULL, ?2, ?3)",
+            )?;
+
+            for entry in entries {
+                let item = &entry.trashed_item;
+                let resolved_note_id = match &entry.note_id {
+                    Some(id) => Some(id.clone()),
+                    None if item.original_rel_path.ends_with(".md") => stmt_find_note
+                        .query_row(params![&item.original_rel_path], |r| r.get::<_, String>(0))
+                        .optional()?,
+                    None => None,
+                };
+
+                if let Some(ref note_id) = resolved_note_id {
+                    stmt_del_fts.execute(params![note_id])?;
+                    stmt_del_facets.execute(params![note_id])?;
+                    stmt_del_edges.execute(params![note_id])?;
+                    stmt_del_chunks.execute(params![note_id])?;
+                    stmt_del_triage.execute(params![note_id])?;
+                    stmt_del_proposals.execute(params![note_id])?;
+                    stmt_del_note.execute(params![note_id])?;
+                }
+
+                stmt_ins_trash.execute(params![
+                    &item.id,
+                    &item.original_rel_path,
+                    &item.trash_rel_path,
+                    &item.title,
+                    &item.reason,
+                    item.size_bytes as i64,
+                    item.word_count as i64,
+                    &item.content_sha256,
+                    &item.deleted_at,
+                    &item.expires_at,
+                ])?;
+
+                stmt_ins_sync.execute(params![&item.original_rel_path, actor, &now])?;
+                sync_seqs.push(tx.last_insert_rowid());
+            }
+        }
+
+        tx.commit()?;
+        Ok(sync_seqs)
+    }
+
+    /// Bulk-lookup trashed items by their IDs in chunked SQL queries.
+    pub fn get_trashed_items_by_ids(
+        &self,
+        ids: &[String],
+    ) -> BrainResult<HashMap<String, TrashedItemRecord>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut out = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, original_rel_path, trash_rel_path, title, reason,
+                        size_bytes, word_count, content_sha256, deleted_at, expires_at
+                 FROM trashed_items
+                 WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), row_to_trashed_item)?;
+            for row in rows {
+                let rec = row?;
+                out.insert(rec.id.clone(), rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute a batch of trash restores in ONE SQLite `BEGIN IMMEDIATE ... COMMIT` transaction:
+    /// removes rows from `trashed_items`, appends `sync_log` `'upsert'` entries, and re-upserts
+    /// all restored Markdown notes (including FTS5, facets, and chunks) atomically.
+    pub fn apply_restore_batch(
+        &self,
+        entries: &[RestoreBatchDbEntry],
+        actor: &str,
+    ) -> BrainResult<Vec<i64>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        for entry in entries {
+            if crate::domain::zone::ZoneGatekeeper::is_trash_path(&entry.restored_rel_path) {
+                return Err(BrainError::InvalidPath(format!(
+                    "refusing to log trash path in sync_log: {}",
+                    entry.restored_rel_path
+                )));
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut sync_seqs = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            tx.execute(
+                "DELETE FROM trashed_items WHERE id = ?1",
+                params![&entry.trash_id],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_log (rel_path, op, old_path, content_sha256, actor, created_at)
+                 VALUES (?1, 'upsert', NULL, ?2, ?3, ?4)",
+                params![
+                    &entry.restored_rel_path,
+                    &entry.content_sha256,
+                    actor,
+                    &now
+                ],
+            )?;
+            let seq = tx.last_insert_rowid();
+            if let Some(ref upsert) = entry.note_upsert {
+                upsert_note_in_tx(&tx, upsert, Some(seq), &now)?;
+            }
+            sync_seqs.push(seq);
+        }
+
+        tx.commit()?;
+        Ok(sync_seqs)
+    }
+
+    /// Replace outgoing edges for a batch of notes in ONE single SQLite transaction.
+    pub fn replace_edges_batch(&self, batch: &[NoteEdgesBatchEntry]) -> BrainResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt_del = tx.prepare_cached("DELETE FROM edges WHERE source_id = ?1")?;
+            let mut stmt_ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO edges (source_id, target_id, edge_type, weight) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (source_id, edges) in batch {
+                stmt_del.execute(params![source_id])?;
+                for (target_id, edge_type, weight) in edges {
+                    if target_id == source_id {
+                        continue;
+                    }
+                    let _ = stmt_ins.execute(params![source_id, target_id, edge_type, weight]);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Single-query load of all indexed notes with aggregated backlink and outlink counts
     /// for the Automated Vault Hygiene Scanner (zero N+1 queries!).
     pub fn load_hygiene_note_stats(&self) -> BrainResult<HashMap<String, NoteHygieneRow>> {
@@ -2988,6 +3122,166 @@ impl BrainDb {
             .optional()?;
         Ok(cnt.unwrap_or(0).max(0) as usize)
     }
+}
+
+fn upsert_note_in_tx(
+    tx: &Transaction<'_>,
+    input: &NoteUpsert,
+    sync_seq_override: Option<i64>,
+    now: &str,
+) -> BrainResult<()> {
+    if input.security_zone == SecurityZone::VaultOnly {
+        return Err(BrainError::VaultOnlyBlocked(input.rel_path.clone()));
+    }
+
+    let eff_sync_seq = sync_seq_override.unwrap_or(input.sync_seq);
+
+    // Remove any stale row occupying the same rel_path with a different id FIRST
+    // (e.g. reindexing a file without frontmatter `id:`), so it doesn't collide with its own slug!
+    if let Some(old_id) = tx
+        .query_row(
+            "SELECT id FROM notes WHERE rel_path = ?1 AND id != ?2",
+            params![&input.rel_path, &input.id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&old_id])?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", params![&old_id])?;
+    }
+
+    // Disambiguate slug if another note (at a different rel_path) already owns this slug
+    let mut slug = input.slug.clone();
+    let existing_slug_owner: Option<String> = tx
+        .query_row(
+            "SELECT id FROM notes WHERE slug = ?1",
+            params![&slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(owner_id) = existing_slug_owner
+        && owner_id != input.id
+    {
+        slug = crate::domain::frontmatter::derive_full_path_slug(&input.rel_path);
+        let still_taken: Option<String> = tx
+            .query_row(
+                "SELECT id FROM notes WHERE slug = ?1 AND id != ?2",
+                params![&slug, &input.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if still_taken.is_some() {
+            let short_id = &input.id[..input.id.len().min(8)];
+            slug = format!("{slug}-{short_id}");
+        }
+    }
+
+    tx.execute(
+        r#"
+        INSERT INTO notes (
+            id, rel_path, slug, title, security_zone, tree_path, note_type, maturity,
+            author_type, author_id, content_sha256, sync_seq, word_count,
+            size_bytes, excerpt, frontmatter_json, rendered_html, created_at, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, ?18
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            rel_path         = excluded.rel_path,
+            slug             = excluded.slug,
+            title            = excluded.title,
+            security_zone    = excluded.security_zone,
+            tree_path        = excluded.tree_path,
+            note_type        = excluded.note_type,
+            maturity         = excluded.maturity,
+            author_type      = excluded.author_type,
+            author_id        = excluded.author_id,
+            content_sha256   = excluded.content_sha256,
+            sync_seq         = CASE WHEN excluded.sync_seq > 0 THEN excluded.sync_seq ELSE notes.sync_seq END,
+            word_count       = excluded.word_count,
+            size_bytes       = excluded.size_bytes,
+            excerpt          = excluded.excerpt,
+            frontmatter_json = excluded.frontmatter_json,
+            rendered_html    = excluded.rendered_html,
+            updated_at       = excluded.updated_at
+        "#,
+        params![
+            &input.id,
+            &input.rel_path,
+            &slug,
+            &input.title,
+            input.security_zone.as_str(),
+            &input.tree_path,
+            &input.note_type,
+            input.maturity,
+            &input.author_type,
+            &input.author_id,
+            &input.content_sha256,
+            eff_sync_seq,
+            input.word_count as i64,
+            input.size_bytes as i64,
+            &input.excerpt,
+            &input.frontmatter_json,
+            &input.rendered_html,
+            now
+        ],
+    )?;
+
+    // Sync multi-axis tree facets
+    tx.execute("DELETE FROM note_facets WHERE note_id = ?1", params![&input.id])?;
+    if let Some(ref primary) = input.tree_path
+        && !primary.trim().is_empty()
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO note_facets (note_id, tree_path, is_primary) VALUES (?1, ?2, 1)",
+            params![&input.id, primary.trim()],
+        )?;
+    }
+    for facet in &input.tree_facets {
+        let trimmed = facet.trim();
+        if !trimmed.is_empty() && input.tree_path.as_deref() != Some(trimmed) {
+            tx.execute(
+                "INSERT OR IGNORE INTO note_facets (note_id, tree_path, is_primary) VALUES (?1, ?2, 0)",
+                params![&input.id, trimmed],
+            )?;
+        }
+    }
+
+    // Sync FTS5 row
+    tx.execute("DELETE FROM notes_fts WHERE note_id = ?1", params![&input.id])?;
+    tx.execute(
+        "INSERT INTO notes_fts (note_id, title, tags, headings, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            &input.id,
+            &input.title,
+            &input.tags_text,
+            &input.headings_text,
+            &input.body_text
+        ],
+    )?;
+
+    // Sync chunks + float vectors (falls back to compact deterministic local embedding when none provided)
+    tx.execute("DELETE FROM note_chunks WHERE note_id = ?1", params![&input.id])?;
+    for (chunk, maybe_emb) in &input.chunks {
+        let vec = match maybe_emb {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => compute_local_embedding(&format!("{} {}", chunk.heading_path, chunk.chunk_text)),
+        };
+        let blob = encode_f32_vec(&vec);
+        tx.execute(
+            "INSERT INTO note_chunks (note_id, heading_path, chunk_text, chunk_sha256, embedding) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                &input.id,
+                &chunk.heading_path,
+                &chunk.chunk_text,
+                &chunk.chunk_sha256,
+                &blob
+            ],
+        )?;
+    }
+
+    Ok(())
 }
 
 fn compute_days_remaining(expires_at: &str) -> i64 {

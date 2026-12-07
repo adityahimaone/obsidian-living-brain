@@ -3,7 +3,7 @@ import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { formatRelativeTime } from '@/lib/format';
 import type { ConflictFork } from '@/types/brain';
-import { DitherSkeleton } from '@/components/DitherSurface';
+import { StudioListSkeleton } from '@/components/Skeletons';
 import { UiButton, UiTabs, UiTabsList, UiTabsPanel, UiTabsTab } from '@/components/ui';
 import { IconAlert, IconCheck } from '@/components/Icons';
 
@@ -97,10 +97,7 @@ export default function StudioConflictsPage() {
       </div>
 
       {loading ? (
-        <div className="panel" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <DitherSkeleton height={16} width="40%" />
-          <DitherSkeleton height={96} width="100%" />
-        </div>
+        <StudioListSkeleton rows={4} />
       ) : conflicts.length === 0 ? (
         <div className="panel empty-state">
           <IconCheck size={20} />

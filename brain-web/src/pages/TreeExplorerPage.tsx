@@ -5,7 +5,8 @@ import { colorForDomain, maturityLabel } from '@/lib/format';
 import { Link } from '@/lib/router';
 import { useViewportZoomGuard } from '@/hooks/useViewportZoomGuard';
 import type { KnowledgeTreeNode } from '@/types/brain';
-import { UiButton, UiTooltip } from '@/components/ui';
+import { UiButton, UiSelect, UiTooltip, type UiSelectOption } from '@/components/ui';
+import { StageCanvasLoader } from '@/components/Skeletons';
 import {
   IconFile,
   IconGlobe,
@@ -116,6 +117,14 @@ export default function TreeExplorerPage() {
     if (tree) walk(tree.roots);
     return out;
   }, [tree]);
+
+  const facetOptions = useMemo<UiSelectOption<string>[]>(
+    () => [
+      { value: '__all__', label: 'All facets (no filter)' },
+      ...allBranchIds.map((id) => ({ value: id, label: `Facet: ${id}` })),
+    ],
+    [allBranchIds],
+  );
 
   useEffect(() => {
     const svgEl = svgRef.current;
@@ -333,20 +342,15 @@ export default function TreeExplorerPage() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <select
-            className="input-field"
-            style={{ width: 190, height: 28, padding: '0 8px', fontSize: 12 }}
-            value={facetHighlight}
-            onChange={(e) => setFacetHighlight(e.target.value)}
+          <UiSelect
+            size="sm"
+            className="stage-select-md"
+            value={facetHighlight || '__all__'}
+            onValueChange={(next) => setFacetHighlight(next === '__all__' ? '' : next)}
+            options={facetOptions}
+            align="end"
             aria-label="Highlight multi-axis facet"
-          >
-            <option value="">All facets (no filter)</option>
-            {allBranchIds.map((id) => (
-              <option key={id} value={id}>
-                Facet: {id}
-              </option>
-            ))}
-          </select>
+          />
           <UiButton size="sm" onClick={() => setCollapsedIds({})}>
             Expand All
           </UiButton>
@@ -386,11 +390,19 @@ export default function TreeExplorerPage() {
       </div>
 
       <div ref={stageRef} className="stage-canvas-wrap stage-viewport-guard">
-        <svg
-          ref={svgRef}
-          className="stage-interactive-surface"
-          style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%', display: 'block' }}
-        />
+        {!tree ? (
+          <StageCanvasLoader
+            variant="tree"
+            label="Loading Knowledge Tree…"
+            subtitle="Computing branch hierarchy & maturity rings"
+          />
+        ) : (
+          <svg
+            ref={svgRef}
+            className="stage-interactive-surface"
+            style={{ position: 'relative', zIndex: 1, width: '100%', height: '100%', display: 'block' }}
+          />
+        )}
 
         <div
           className="stage-overlay-card"
