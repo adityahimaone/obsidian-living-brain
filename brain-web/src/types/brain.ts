@@ -436,6 +436,22 @@ export interface BulkMoveResponse {
   failed: Array<{ path: string; error: string }>;
 }
 
+export interface FolderTrashResponse {
+  ok?: boolean;
+  folder_path: string;
+  trashed_count: number;
+  removed_empty_dirs: number;
+  trashed_items: TrashedItem[];
+}
+
+export interface FolderRenameResponse {
+  ok?: boolean;
+  old_path: string;
+  new_path: string;
+  moved_files: number;
+  rewritten_links_count: number;
+}
+
 export interface RestoreTrashedResponse {
   ok?: boolean;
   id: string;

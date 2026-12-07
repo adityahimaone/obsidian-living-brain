@@ -32,6 +32,37 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
   </body>
 </html>"#;
 
+const PUBLIC_BRAND_ASSETS: &[&str] = &[
+    "favicon.svg",
+    "logo.svg",
+    "logo-dark.svg",
+    "apple-touch-icon.png",
+    "icon-192.png",
+    "icon-512.png",
+    "manifest.webmanifest",
+];
+
+/// Determine the exact MIME type for embedded static assets, guaranteeing
+/// accurate types for SVG, PNG, and Web App Manifest files.
+pub fn content_type_for_asset(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".svg") {
+        "image/svg+xml".to_string()
+    } else if lower.ends_with(".png") {
+        "image/png".to_string()
+    } else if lower.ends_with(".webmanifest") {
+        "application/manifest+json".to_string()
+    } else if lower.ends_with(".ico") {
+        "image/x-icon".to_string()
+    } else if lower.ends_with(".webp") {
+        "image/webp".to_string()
+    } else {
+        mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string()
+    }
+}
+
 /// Serve embedded `brain-web/dist` assets, SPA routes, and <1ms Rust HTML/OG shell injection on `/n/:slug`.
 pub async fn serve_spa_or_asset(
     State(state): State<Arc<AppState>>,
@@ -41,23 +72,30 @@ pub async fn serve_spa_or_asset(
     let raw_path = uri.path();
     let trimmed = raw_path.trim_start_matches('/');
 
-    // 1. Direct static asset hit (JS/CSS/SVG/fonts/etc.)
+    // 1. Direct static asset hit (JS/CSS/SVG/PNG/webmanifest/fonts — always accessible unauthenticated!)
     if !trimmed.is_empty()
         && trimmed != "index.html"
         && let Some(asset) = WebAssets::get(trimmed)
     {
-        let mime = mime_guess::from_path(trimmed).first_or_octet_stream();
+        let mime = content_type_for_asset(trimmed);
         let mut resp = (StatusCode::OK, asset.data.into_owned()).into_response();
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_str(mime.as_ref())
+            HeaderValue::from_str(&mime)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
         );
-        if trimmed.starts_with("assets/") && !session.is_owner {
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
+        if !session.is_owner {
+            if trimmed.starts_with("assets/") {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            } else if PUBLIC_BRAND_ASSETS.contains(&trimmed) {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=3600"),
+                );
+            }
         }
         return resp;
     }

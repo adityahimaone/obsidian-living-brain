@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
 import { ApiError, brainApi } from '@/lib/api';
+import { BrainLogo } from '@/components/BrainLogo';
 import { DitherAtmosphere } from '@/components/DitherSurface';
 import { UiButton } from '@/components/ui/Button';
 import { UiField, UiFieldLabel } from '@/components/ui/Field';
@@ -127,10 +128,11 @@ export function LockScreen() {
         <section className="lock-card" aria-label="Unlock Living Brain vault">
           <header className="lock-card-header">
             <div className="lock-brand-row">
-              <span className="lock-brand-glyph" aria-hidden="true">
-                B
-              </span>
-              <span className="mono lock-brand-meta">LIVING BRAIN · V2</span>
+              <BrainLogo size={40} variant="mark" className="lock-brand-logo" />
+              <div className="lock-brand-copy">
+                <span className="lock-brand-name">Living Brain</span>
+                <span className="mono lock-brand-meta">PERSONAL KNOWLEDGE VAULT</span>
+              </div>
             </div>
             <h1 className="lock-title serif">Vault Locked</h1>
             <p className="lock-subtitle">

@@ -67,6 +67,7 @@ interface SubChip {
   key: string;
   label: string;
   count: number;
+  folder?: FolderNode;
   onClick: () => void;
 }
 
@@ -143,12 +144,14 @@ export function ChildNoteList({
   zoneFilter,
   onSelect,
   onClose,
+  onOpenFolderMenu,
 }: {
   selection: ChildPaneSelection;
   open: boolean;
   zoneFilter: 'all' | 'public' | 'private';
   onSelect: (next: ChildPaneSelection) => void;
   onClose: () => void;
+  onOpenFolderMenu?: (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => void;
 }) {
   const { auth, tree, folders, dataVersion, pushToast, bumpDataVersion, refreshTrashCount } =
     useBrain();
@@ -306,6 +309,7 @@ export function ChildNoteList({
             key: f.path,
             label: f.name,
             count: f.file_count,
+            folder: f,
             onClick: () => onSelect({ kind: 'folder', folderPath: f.path }),
           });
         }
@@ -337,6 +341,7 @@ export function ChildNoteList({
               key: sub.path,
               label: sub.name,
               count: sub.file_count,
+              folder: sub,
               onClick: () => onSelect({ kind: 'folder', folderPath: sub.path }),
             });
           }
@@ -665,8 +670,32 @@ export function ChildNoteList({
                   key={chip.key}
                   type="button"
                   className="child-subchip"
+                  data-folder-path={chip.folder?.path}
                   onClick={chip.onClick}
-                  title={`Open ${chip.label} (${chip.count})`}
+                  onContextMenu={
+                    chip.folder && onOpenFolderMenu
+                      ? (e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onOpenFolderMenu(chip.folder!, e);
+                        }
+                      : undefined
+                  }
+                  onDoubleClick={
+                    chip.folder && onOpenFolderMenu
+                      ? (e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          window.getSelection()?.removeAllRanges();
+                          onOpenFolderMenu(chip.folder!, e);
+                        }
+                      : undefined
+                  }
+                  title={
+                    chip.folder
+                      ? `${chip.folder.path} (${chip.count}) — Right-click or double-click for actions`
+                      : `Open ${chip.label} (${chip.count})`
+                  }
                 >
                   <IconFolder size={11} />
                   <span className="child-subchip-label">{chip.label}</span>

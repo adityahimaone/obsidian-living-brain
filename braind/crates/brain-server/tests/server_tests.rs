@@ -1644,3 +1644,304 @@ async fn v3_crud_trash_hygiene_and_enriched_metadata_endpoints() {
     assert!(h.vault_dir.join("10-Projects/Moved/link-parent.md").exists());
 }
 
+#[tokio::test]
+async fn folder_trash_rename_and_static_brand_asset_mimes() {
+    let h = spawn_harness().await;
+    let client = reqwest::Client::new();
+
+    // 0. Static brand asset MIME type mapping guarantees
+    use brain_server::web::static_embed::content_type_for_asset;
+    assert_eq!(content_type_for_asset("favicon.svg"), "image/svg+xml");
+    assert_eq!(content_type_for_asset("logo.svg"), "image/svg+xml");
+    assert_eq!(content_type_for_asset("logo-dark.svg"), "image/svg+xml");
+    assert_eq!(content_type_for_asset("apple-touch-icon.png"), "image/png");
+    assert_eq!(content_type_for_asset("icon-192.png"), "image/png");
+    assert_eq!(content_type_for_asset("icon-512.png"), "image/png");
+    assert_eq!(
+        content_type_for_asset("manifest.webmanifest"),
+        "application/manifest+json"
+    );
+
+    // 1. Unauthenticated POST /api/folders/trash & /api/folders/rename -> 401
+    assert_eq!(
+        client
+            .post(format!("{}/api/folders/trash", h.public_url))
+            .json(&json!({ "path": "TestDelete" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/folders/rename", h.public_url))
+            .json(&json!({ "old_path": "TestDelete", "new_path": "Renamed" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Owner login
+    let login = client
+        .post(format!("{}/api/auth/dev-login", h.public_url))
+        .json(&json!({ "token": "test-owner-secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2. Protected / invalid paths -> 400 Bad Request
+    for bad in [
+        "",
+        "/",
+        ".",
+        "..",
+        "Test/../Other",
+        "_system",
+        "_system/_trash",
+        ".git",
+        ".obsidian",
+        ".stfolder",
+        "Keys",
+        "Finance",
+        "Notes/Keys",
+        "Notes/Finance",
+    ] {
+        let res = client
+            .post(format!("{}/api/folders/trash", h.public_url))
+            .header("Cookie", &cookie)
+            .json(&json!({ "path": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            400,
+            "expected 400 for POST /api/folders/trash path={bad:?}"
+        );
+    }
+
+    // Seed nested folder with .md + .canvas + empty folder + external referencing note
+    fs::create_dir_all(h.vault_dir.join("TestDelete/Sub")).unwrap();
+    fs::write(
+        h.vault_dir.join("TestDelete/Sub/a.md"),
+        "# Note A\n\nInside nested subfolder.\n",
+    )
+    .unwrap();
+    fs::write(
+        h.vault_dir.join("TestDelete/b.md"),
+        "# Note B\n\nInside parent folder.\n",
+    )
+    .unwrap();
+    fs::write(
+        h.vault_dir.join("TestDelete/Sub/map.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(h.vault_dir.join("EmptyDir")).unwrap();
+    fs::create_dir_all(h.vault_dir.join("KeepMe")).unwrap();
+    fs::write(
+        h.vault_dir.join("KeepMe/ref.md"),
+        "# Ref\n\nPoints to [[TestDelete/Sub/a]].\n",
+    )
+    .unwrap();
+    h.state.store.reindex_vault().unwrap();
+
+    // Subscribe to WS broadcast + SSE events to verify real-time deltas
+    let mut ws_rx = h.state.ws_tx.subscribe();
+    let mut sse_rx = h.state.events_tx.subscribe();
+
+    // 3. Delete empty folder -> 200, trashed_count: 0, removed_empty_dirs: 1
+    let empty_res = client
+        .post(format!("{}/api/folders/trash", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "path": "EmptyDir" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), 200);
+    let empty_body: Value = empty_res.json().await.unwrap();
+    assert_eq!(empty_body["ok"], true);
+    assert_eq!(empty_body["folder_path"], "EmptyDir");
+    assert_eq!(empty_body["trashed_count"], 0);
+    assert_eq!(empty_body["removed_empty_dirs"], 1);
+    assert!(!h.vault_dir.join("EmptyDir").exists());
+
+    // Drain SSE from empty delete
+    while sse_rx.try_recv().is_ok() {}
+
+    // 4. Rename folder first -> moves files, preserves wikilinks, broadcasts WS rename + SSE note_changed
+    let conflict_res = client
+        .post(format!("{}/api/folders/rename", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "old_path": "TestDelete", "new_path": "KeepMe" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), 409);
+
+    let rename_res = client
+        .post(format!("{}/api/folders/rename", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "old_path": "TestDelete", "new_path": "MovedFolder" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_res.status(), 200);
+    let rename_body: Value = rename_res.json().await.unwrap();
+    assert_eq!(rename_body["ok"], true);
+    assert_eq!(rename_body["old_path"], "TestDelete");
+    assert_eq!(rename_body["new_path"], "MovedFolder");
+    assert_eq!(rename_body["moved_files"], 3);
+    assert_eq!(rename_body["rewritten_links_count"], 1);
+    assert!(!h.vault_dir.join("TestDelete").exists());
+    assert!(h.vault_dir.join("MovedFolder/Sub/a.md").exists());
+
+    let ref_content = fs::read_to_string(h.vault_dir.join("KeepMe/ref.md")).unwrap();
+    assert!(ref_content.contains("[[MovedFolder/Sub/a]]"));
+
+    let mut ws_renames = 0usize;
+    while let Ok(frame) = ws_rx.try_recv() {
+        if let brain_server::state::WsBroadcastFrame::Delta { op, .. } = frame
+            && op == "rename"
+        {
+            ws_renames += 1;
+        }
+    }
+    assert_eq!(ws_renames, 3);
+
+    let mut sse_changed = 0usize;
+    let mut sse_tree_mut = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event_type == "note_changed" {
+            sse_changed += 1;
+        } else if ev.event_type == "KnowledgeTreeMutated" {
+            sse_tree_mut = true;
+        }
+    }
+    assert_eq!(sse_changed, 3);
+    assert!(sse_tree_mut);
+
+    // 5. Soft-delete the renamed nested folder -> moves all 3 files to _system/_trash/, removes empty dirs
+    let trash_res = client
+        .post(format!("{}/api/folders/trash", h.public_url))
+        .header("Cookie", &cookie)
+        .json(&json!({ "path": "MovedFolder" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trash_res.status(), 200);
+    let trash_body: Value = trash_res.json().await.unwrap();
+    assert_eq!(trash_body["ok"], true);
+    assert_eq!(trash_body["folder_path"], "MovedFolder");
+    assert_eq!(trash_body["trashed_count"], 3);
+    assert_eq!(trash_body["removed_empty_dirs"], 2);
+    let trashed_items = trash_body["trashed_items"].as_array().unwrap();
+    assert_eq!(trashed_items.len(), 3);
+    assert!(!h.vault_dir.join("MovedFolder").exists());
+
+    let mut ws_deletes = 0usize;
+    while let Ok(frame) = ws_rx.try_recv() {
+        if let brain_server::state::WsBroadcastFrame::Delta { op, .. } = frame
+            && op == "delete"
+        {
+            ws_deletes += 1;
+        }
+    }
+    assert_eq!(ws_deletes, 3);
+
+    let mut sse_deleted = 0usize;
+    let mut sse_tree_mut_del = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event_type == "note_deleted" {
+            sse_deleted += 1;
+        } else if ev.event_type == "KnowledgeTreeMutated" {
+            sse_tree_mut_del = true;
+        }
+    }
+    assert_eq!(sse_deleted, 3);
+    assert!(sse_tree_mut_del);
+
+    // Folder must be gone from /api/folders and notes gone from /api/notes
+    let folders_after: Value = client
+        .get(format!("{}/api/folders", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let folder_names: Vec<&str> = folders_after["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert!(!folder_names.contains(&"MovedFolder"));
+    assert!(folder_names.contains(&"KeepMe"));
+
+    let notes_after: Value = client
+        .get(format!("{}/api/notes?limit=500", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        notes_after["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| !n["rel_path"].as_str().unwrap().starts_with("MovedFolder/"))
+    );
+
+    // Restoring all 3 trashed items from Trash Bin brings the folder & files back!
+    for item in trashed_items {
+        let id = item["id"].as_str().unwrap();
+        let r = client
+            .post(format!("{}/api/studio/trash/{id}/restore", h.public_url))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    assert!(h.vault_dir.join("MovedFolder/Sub/a.md").exists());
+    assert!(h.vault_dir.join("MovedFolder/b.md").exists());
+    assert!(h.vault_dir.join("MovedFolder/Sub/map.canvas").exists());
+
+    let folders_restored: Value = client
+        .get(format!("{}/api/folders", h.public_url))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        folders_restored["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "MovedFolder")
+    );
+}
+
+

@@ -2278,6 +2278,165 @@ pub async fn post_bulk_move(
     .into_response()
 }
 
+#[derive(Deserialize)]
+pub struct FolderTrashPayload {
+    pub path: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub async fn post_trash_folder(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<FolderTrashPayload>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    match state
+        .store
+        .soft_delete_folder(&payload.path, &Actor::Web, payload.reason.as_deref())
+    {
+        Ok(outcome) => {
+            for (item, &seq) in outcome
+                .trashed_items
+                .iter()
+                .zip(outcome.trashed_sync_seqs.iter())
+            {
+                state.broadcast_delta(
+                    seq,
+                    "delete",
+                    &item.original_rel_path,
+                    None,
+                    None,
+                    None,
+                    &Actor::Web.as_tag(),
+                    None,
+                );
+                state.emit_note_deleted(
+                    &item.original_rel_path,
+                    seq,
+                    &Actor::Web.as_tag(),
+                    Some(&item.id),
+                );
+            }
+
+            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                reason: format!("trash_folder:{}", outcome.folder_path),
+            });
+            let _ = state.git_tx.send((
+                Actor::Human(String::new()),
+                format!(
+                    "trash folder {} ({} files)",
+                    outcome.folder_path, outcome.trashed_count
+                ),
+            ));
+            let _ = state
+                .tree_tx
+                .send(format!("trash_folder:{}", outcome.folder_path));
+
+            Json(serde_json::json!({
+                "ok": true,
+                "folder_path": outcome.folder_path,
+                "trashed_count": outcome.trashed_count,
+                "removed_empty_dirs": outcome.removed_empty_dirs,
+                "trashed_items": outcome.trashed_items,
+            }))
+            .into_response()
+        }
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct FolderRenamePayload {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+pub async fn post_rename_folder(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(session): axum::Extension<SessionContext>,
+    Json(payload): Json<FolderRenamePayload>,
+) -> Response {
+    if !session.is_owner {
+        return auth_required_response();
+    }
+
+    match state
+        .store
+        .rename_folder(&payload.old_path, &payload.new_path, &Actor::Web)
+    {
+        Ok(outcome) => {
+            for entry in &outcome.moved_entries {
+                let content = state.store.read_raw_file(&entry.new_rel_path).ok();
+                let sha = content.as_deref().map(|c| sha256_hex(c.as_bytes())).or_else(|| {
+                    fs::read(state.config.vault_dir.join(&entry.new_rel_path))
+                        .ok()
+                        .map(|b| sha256_hex(&b))
+                });
+                state.broadcast_delta(
+                    entry.sync_seq,
+                    "rename",
+                    &entry.new_rel_path,
+                    Some(entry.old_rel_path.clone()),
+                    sha,
+                    content,
+                    &Actor::Web.as_tag(),
+                    None,
+                );
+                state.emit_note_changed(
+                    &entry.new_rel_path,
+                    Some(&entry.old_rel_path),
+                    entry.slug.as_deref(),
+                    entry.sync_seq,
+                    &Actor::Web.as_tag(),
+                );
+            }
+
+            state.emit_domain_event(DomainEvent::KnowledgeTreeMutated {
+                reason: format!("rename_folder:{}->{}", outcome.old_path, outcome.new_path),
+            });
+            let _ = state.git_tx.send((
+                Actor::Human(String::new()),
+                format!(
+                    "rename folder {} -> {} ({} files)",
+                    outcome.old_path, outcome.new_path, outcome.moved_files
+                ),
+            ));
+            let _ = state
+                .tree_tx
+                .send(format!("rename_folder:{}", outcome.new_path));
+
+            Json(serde_json::json!({
+                "ok": true,
+                "old_path": outcome.old_path,
+                "new_path": outcome.new_path,
+                "moved_files": outcome.moved_files,
+                "rewritten_links_count": outcome.rewritten_links_count,
+            }))
+            .into_response()
+        }
+        Err(BrainError::Conflict(msg)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
+        Err(BrainError::NotFound(_)) => zero_leak_not_found(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 // --- Owner Studio: Automated Vault Hygiene Scanner & 30-Day Trash Bin (STRICT 404 when !is_owner) ---
 
 #[derive(Deserialize, Default)]

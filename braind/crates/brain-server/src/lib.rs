@@ -101,6 +101,8 @@ pub fn build_public_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/tree", get(web::api::get_tree))
         .route("/api/folders", get(web::api::get_folders))
+        .route("/api/folders/trash", post(web::api::post_trash_folder))
+        .route("/api/folders/rename", post(web::api::post_rename_folder))
         .route("/api/graph", get(web::api::get_graph))
         .route("/api/canvases", get(web::api::get_canvases))
         .route("/api/canvases/{slug}", get(web::api::get_canvas_by_slug))

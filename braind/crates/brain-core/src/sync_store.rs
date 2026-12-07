@@ -73,6 +73,34 @@ pub struct RenameOutcome {
     pub note: Option<NoteRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderTrashOutcome {
+    pub folder_path: String,
+    pub trashed_count: usize,
+    pub trashed_items: Vec<TrashedItemRecord>,
+    pub removed_empty_dirs: usize,
+    #[serde(skip)]
+    pub trashed_sync_seqs: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MovedFolderFile {
+    pub old_rel_path: String,
+    pub new_rel_path: String,
+    pub sync_seq: i64,
+    pub slug: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderRenameOutcome {
+    pub old_path: String,
+    pub new_path: String,
+    pub moved_files: usize,
+    pub rewritten_links_count: usize,
+    #[serde(skip)]
+    pub moved_entries: Vec<MovedFolderFile>,
+}
+
 #[derive(Clone)]
 pub struct SyncStore {
     vault_dir: PathBuf,
@@ -130,6 +158,75 @@ impl SyncStore {
             }
         }
         Ok(trimmed.to_string())
+    }
+
+    /// Normalize and strictly validate a vault-relative folder path.
+    /// Rejects empty/root, `.`, `..`, any traversal, `_system` (or anything beneath it),
+    /// ignored VCS/tool folders (`.git`, `.obsidian`, `.stfolder`, `.trash`), and
+    /// `vault-only` folders (`Keys`, `Finance`, `Notes/Keys`, `Notes/Finance`, etc.).
+    pub fn sanitize_folder_path(folder_path: &str) -> BrainResult<String> {
+        let replaced = folder_path.replace('\\', "/");
+        let trimmed = replaced.trim().trim_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(BrainError::InvalidPath(format!(
+                "invalid folder path: {folder_path}"
+            )));
+        }
+
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in trimmed.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "." || seg == ".." {
+                return Err(BrainError::InvalidPath(format!(
+                    "path traversal or relative segment is not allowed: {folder_path}"
+                )));
+            }
+            parts.push(seg);
+        }
+        if parts.is_empty() {
+            return Err(BrainError::InvalidPath(format!(
+                "invalid folder path: {folder_path}"
+            )));
+        }
+
+        let clean = parts.join("/");
+        for comp in Path::new(&clean).components() {
+            match comp {
+                Component::Normal(_) => {}
+                _ => {
+                    return Err(BrainError::InvalidPath(format!(
+                        "invalid folder path: {folder_path}"
+                    )));
+                }
+            }
+        }
+
+        if ZoneGatekeeper::is_vault_only_path(&clean) {
+            return Err(BrainError::VaultOnlyBlocked(clean));
+        }
+        if ZoneGatekeeper::is_protected_system_path(&clean, false) {
+            return Err(BrainError::InvalidPath(format!(
+                "cannot modify protected system folder: {clean}"
+            )));
+        }
+
+        Ok(clean)
+    }
+
+    fn verify_dir_within_vault(&self, abs_dir: &Path, clean: &str) -> BrainResult<()> {
+        if !abs_dir.exists() || !abs_dir.is_dir() {
+            return Err(BrainError::NotFound(clean.to_string()));
+        }
+        let canon_vault = fs::canonicalize(&self.vault_dir)?;
+        let canon_dir = fs::canonicalize(abs_dir)?;
+        if canon_dir == canon_vault || !canon_dir.starts_with(&canon_vault) {
+            return Err(BrainError::InvalidPath(format!(
+                "folder resolves outside vault root: {clean}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn resolve_abs_path(&self, rel_path: &str) -> BrainResult<PathBuf> {
@@ -728,6 +825,356 @@ impl SyncStore {
     ) -> BrainResult<i64> {
         let outcome = self.rename_or_move_note(old_rel_path, new_rel_path, actor)?;
         Ok(outcome.sync_seq)
+    }
+
+    /// Recursively soft-delete all non-protected files inside `folder_path` into `_system/_trash/`
+    /// (deepest-first), then remove now-empty directories inside `folder_path` (including `folder_path`
+    /// itself if empty). Never removes the vault root or any directory still containing protected files.
+    pub fn soft_delete_folder(
+        &self,
+        folder_path: &str,
+        actor: &Actor,
+        reason: Option<&str>,
+    ) -> BrainResult<FolderTrashOutcome> {
+        let clean_folder = Self::sanitize_folder_path(folder_path)?;
+        let abs_folder = self.vault_dir.join(&clean_folder);
+        self.verify_dir_within_vault(&abs_folder, &clean_folder)?;
+
+        let default_reason = format!("folder_delete:{clean_folder}");
+        let eff_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_reason);
+
+        let mut files: Vec<String> = Vec::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+
+        for entry in WalkDir::new(&abs_folder)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&self.vault_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            if ZoneGatekeeper::is_vault_only_path(&rel_str)
+                || ZoneGatekeeper::is_protected_system_path(&rel_str, false)
+            {
+                continue;
+            }
+            if entry.file_type().is_file() {
+                files.push(rel_str);
+            } else if entry.file_type().is_dir() {
+                dirs.push(path.to_path_buf());
+            }
+        }
+
+        // Sort deepest-first (then deterministic lexicographical order)
+        files.sort_by(|a, b| {
+            let depth_a = a.matches('/').count();
+            let depth_b = b.matches('/').count();
+            depth_b.cmp(&depth_a).then_with(|| a.cmp(b))
+        });
+
+        let mut trashed_items: Vec<TrashedItemRecord> = Vec::with_capacity(files.len());
+        let mut trashed_sync_seqs: Vec<i64> = Vec::with_capacity(files.len());
+
+        for rel_file in files {
+            let outcome = self.soft_delete_path(&rel_file, actor, eff_reason)?;
+            trashed_items.push(outcome.trashed_item);
+            trashed_sync_seqs.push(outcome.sync_seq);
+        }
+
+        // Remove now-empty directories deepest-first (never vault root, never non-empty dirs)
+        dirs.sort_by(|a, b| {
+            let depth_a = a.components().count();
+            let depth_b = b.components().count();
+            depth_b.cmp(&depth_a).then_with(|| b.cmp(a))
+        });
+
+        let canon_vault = fs::canonicalize(&self.vault_dir)?;
+        let mut removed_empty_dirs = 0usize;
+        for dir_abs in dirs {
+            if !dir_abs.exists() || !dir_abs.is_dir() {
+                continue;
+            }
+            let Ok(canon_dir) = fs::canonicalize(&dir_abs) else {
+                continue;
+            };
+            if canon_dir == canon_vault || !canon_dir.starts_with(&canon_vault) {
+                continue;
+            }
+            let is_empty = fs::read_dir(&dir_abs)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty && fs::remove_dir(&dir_abs).is_ok() {
+                removed_empty_dirs += 1;
+            }
+        }
+
+        Ok(FolderTrashOutcome {
+            folder_path: clean_folder,
+            trashed_count: trashed_items.len(),
+            trashed_items,
+            removed_empty_dirs,
+            trashed_sync_seqs,
+        })
+    }
+
+    /// Safely rename/move a folder inside the Canonical Vault, updating SQLite `notes`/`edges`/`sync_log`
+    /// and rewriting path-qualified wikilinks across the vault.
+    pub fn rename_folder(
+        &self,
+        old_path: &str,
+        new_path: &str,
+        actor: &Actor,
+    ) -> BrainResult<FolderRenameOutcome> {
+        let old_clean = Self::sanitize_folder_path(old_path)?;
+        let new_clean = Self::sanitize_folder_path(new_path)?;
+
+        let old_abs = self.vault_dir.join(&old_clean);
+        self.verify_dir_within_vault(&old_abs, &old_clean)?;
+
+        if old_clean == new_clean {
+            return Ok(FolderRenameOutcome {
+                old_path: old_clean,
+                new_path: new_clean,
+                moved_files: 0,
+                rewritten_links_count: 0,
+                moved_entries: Vec::new(),
+            });
+        }
+
+        if new_clean.starts_with(&format!("{old_clean}/")) {
+            return Err(BrainError::InvalidPath(format!(
+                "cannot move folder into itself: {old_clean} -> {new_clean}"
+            )));
+        }
+
+        let new_abs = self.vault_dir.join(&new_clean);
+        let case_only_same_dir = old_clean.eq_ignore_ascii_case(&new_clean)
+            && new_abs.exists()
+            && fs::canonicalize(&old_abs).ok() == fs::canonicalize(&new_abs).ok();
+        if new_abs.exists() && !case_only_same_dir {
+            return Err(BrainError::Conflict(format!(
+                "destination folder already exists: {new_clean}"
+            )));
+        }
+
+        // Pre-flight walk: reject if folder contains protected/vault-only entries, and collect all file moves
+        let old_prefix = format!("{old_clean}/");
+        let mut file_moves: Vec<(String, String)> = Vec::new();
+        let mut affected_backlink_paths: HashSet<String> = HashSet::new();
+
+        for entry in WalkDir::new(&old_abs)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&self.vault_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            if ZoneGatekeeper::is_vault_only_path(&rel_str) {
+                return Err(BrainError::VaultOnlyBlocked(rel_str));
+            }
+            if ZoneGatekeeper::is_protected_system_path(&rel_str, false) {
+                return Err(BrainError::InvalidPath(format!(
+                    "folder contains protected system entry: {rel_str}"
+                )));
+            }
+            if entry.file_type().is_file() {
+                let Some(suffix) = rel_str.strip_prefix(&old_prefix) else {
+                    continue;
+                };
+                let new_rel = format!("{new_clean}/{suffix}");
+                if ZoneGatekeeper::is_vault_only_path(&new_rel) {
+                    return Err(BrainError::VaultOnlyBlocked(new_rel));
+                }
+                if ZoneGatekeeper::is_protected_system_path(&new_rel, false) {
+                    return Err(BrainError::InvalidPath(format!(
+                        "destination contains protected system path: {new_rel}"
+                    )));
+                }
+                if rel_str.ends_with(".md")
+                    && let Ok(Some(old_note)) =
+                        self.db.get_note_by_path(&rel_str, &AccessScope::Owner)
+                    && let Ok(backlinks) =
+                        self.db.get_backlinks(&old_note.id, &AccessScope::Owner)
+                {
+                    for bl in backlinks {
+                        affected_backlink_paths.insert(bl.rel_path);
+                    }
+                }
+                file_moves.push((rel_str, new_rel));
+            }
+        }
+        file_moves.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if let Some(parent) = new_abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        // Perform atomic directory rename (handling case-only rename on case-insensitive filesystems)
+        if case_only_same_dir {
+            let tmp_name = format!(
+                ".rename_tmp_{}",
+                Uuid::now_v7().to_string().replace('-', "")
+            );
+            let tmp_abs = old_abs
+                .parent()
+                .unwrap_or(&self.vault_dir)
+                .join(tmp_name);
+            fs::rename(&old_abs, &tmp_abs)?;
+            fs::rename(&tmp_abs, &new_abs)?;
+        } else {
+            fs::rename(&old_abs, &new_abs)?;
+        }
+
+        let taxonomy = self.load_taxonomy();
+        let mut moved_entries: Vec<MovedFolderFile> = Vec::with_capacity(file_moves.len());
+        let mut moved_md_pairs: Vec<(String, String)> = Vec::new();
+        let mut pending_edges: Vec<(String, RawLinks)> = Vec::new();
+
+        for (old_rel, new_rel) in &file_moves {
+            let new_file_abs = self.vault_dir.join(new_rel);
+            let raw_bytes = fs::read(&new_file_abs)?;
+            let sha = sha256_hex(&raw_bytes);
+            let seq = self.db.append_sync_log(
+                new_rel,
+                "rename",
+                Some(old_rel),
+                Some(&sha),
+                &actor.as_tag(),
+            )?;
+
+            let mut slug = None;
+            if new_rel.ends_with(".md")
+                && let Ok(content) = String::from_utf8(raw_bytes)
+            {
+                let parsed_check = parse_frontmatter(&content);
+                let fm_has_id = parsed_check
+                    .frontmatter
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !fm_has_id {
+                    let _ = self.db.delete_note_by_path(old_rel)?;
+                }
+                if let Some((info, raw_links)) = self.index_markdown_content_inner(
+                    new_rel,
+                    &content,
+                    seq,
+                    actor,
+                    false,
+                    &taxonomy,
+                )? {
+                    pending_edges.push((info.note_id, raw_links));
+                }
+                slug = self
+                    .db
+                    .get_note_by_path(new_rel, &AccessScope::Owner)?
+                    .map(|n| n.slug);
+                moved_md_pairs.push((old_rel.clone(), new_rel.clone()));
+            } else {
+                let _ = self.db.delete_note_by_path(old_rel)?;
+            }
+
+            moved_entries.push(MovedFolderFile {
+                old_rel_path: old_rel.clone(),
+                new_rel_path: new_rel.clone(),
+                sync_seq: seq,
+                slug,
+            });
+        }
+
+        // Rewrite path-qualified wikilinks across ALL markdown notes in the vault (including moved notes)
+        let mut rewritten_links_count = 0usize;
+        let mut reindexed_paths: HashSet<String> = HashSet::new();
+        if !moved_md_pairs.is_empty() {
+            let all_paths = self.db.list_all_rel_paths()?;
+            for other_rel in all_paths {
+                let other_abs = self.vault_dir.join(&other_rel);
+                let Ok(orig_content) = fs::read_to_string(&other_abs) else {
+                    continue;
+                };
+                let mut current = orig_content.clone();
+                let mut file_rewrites = 0usize;
+                for (old_rel, new_rel) in &moved_md_pairs {
+                    let next = rewrite_path_qualified_wikilinks(&current, old_rel, new_rel);
+                    if next != current {
+                        file_rewrites += 1;
+                        current = next;
+                    }
+                }
+                if file_rewrites > 0 {
+                    rewritten_links_count += file_rewrites;
+                    let _ = write_file_atomic_raw(&other_abs, current.as_bytes());
+                    let sha = sha256_hex(current.as_bytes());
+                    if let Ok(seq) = self.db.append_sync_log(
+                        &other_rel,
+                        "upsert",
+                        None,
+                        Some(&sha),
+                        &actor.as_tag(),
+                    ) {
+                        let _ = self.index_markdown_content(&other_rel, &current, seq, actor);
+                        reindexed_paths.insert(other_rel);
+                    }
+                }
+            }
+        }
+
+        // Resolve edges for all moved markdown notes (skipping ones just fully reindexed above)
+        for (source_id, links) in pending_edges {
+            if let Ok(Some(note)) = self.db.get_note_by_id(&source_id, &AccessScope::Owner)
+                && reindexed_paths.contains(&note.rel_path)
+            {
+                continue;
+            }
+            let mut resolved = Vec::new();
+            for (target, etype) in links {
+                if let Some(info) = self.db.resolve_wikilink_target(&target)? {
+                    resolved.push((info.id, etype, 1));
+                }
+            }
+            self.db.replace_edges_for_note(&source_id, &resolved)?;
+        }
+
+        // Refresh edges for any backlinking notes whose content didn't change (e.g. short `[[Note]]` links)
+        let latest_seq = self.db.latest_sync_seq()?;
+        for bl_old_path in affected_backlink_paths {
+            let bl_current_path = if let Some(suffix) = bl_old_path.strip_prefix(&old_prefix) {
+                format!("{new_clean}/{suffix}")
+            } else {
+                bl_old_path
+            };
+            if reindexed_paths.contains(&bl_current_path) {
+                continue;
+            }
+            let bl_abs = self.vault_dir.join(&bl_current_path);
+            if let Ok(content) = fs::read_to_string(&bl_abs) {
+                let _ = self.index_markdown_content(&bl_current_path, &content, latest_seq, actor);
+            }
+        }
+
+        Ok(FolderRenameOutcome {
+            old_path: old_clean,
+            new_path: new_clean,
+            moved_files: moved_entries.len(),
+            rewritten_links_count,
+            moved_entries,
+        })
     }
 
     /// Index a single file already present on disk (used by FS watcher and `reindex_vault`).

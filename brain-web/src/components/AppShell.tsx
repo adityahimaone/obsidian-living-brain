@@ -2,11 +2,17 @@ import React, { useDeferredValue, useMemo, useState } from 'react';
 import { useBrain } from '@/context/BrainContext';
 import { brainApi } from '@/lib/api';
 import { Link, useRouter } from '@/lib/router';
-import { colorForDomain } from '@/lib/format';
+import { colorForDomain, slugify } from '@/lib/format';
 import type { FolderNode, KnowledgeTreeNode } from '@/types/brain';
+import { BrainLogo } from '@/components/BrainLogo';
 import { SidebarDeviceWidget } from '@/components/DeviceSyncPanel';
 import { DitherSkeleton } from '@/components/DitherSurface';
 import { ChildNoteList, type ChildPaneSelection } from '@/components/ChildNoteList';
+import {
+  FolderContextMenu,
+  makeFolderTarget,
+  type FolderContextTarget,
+} from '@/components/FolderContextMenu';
 import {
   UiButton,
   UiPopover,
@@ -218,6 +224,7 @@ function SidebarFolderRow({
   isFiltering,
   onToggleExpand,
   onSelectFolder,
+  onOpenFolderMenu,
 }: {
   node: FolderNode;
   depth: number;
@@ -226,6 +233,7 @@ function SidebarFolderRow({
   isFiltering: boolean;
   onToggleExpand: (path: string, currentlyOpen: boolean) => void;
   onSelectFolder: (path: string) => void;
+  onOpenFolderMenu: (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => void;
 }) {
   const hasSubfolders = node.folders.length > 0;
   const isOpen = isFiltering ? true : (expanded[node.path] ?? false);
@@ -238,7 +246,19 @@ function SidebarFolderRow({
         style={{ paddingLeft: `${6 + depth * 12}px` }}
         role="button"
         tabIndex={0}
+        data-folder-path={node.path}
         onClick={() => onSelectFolder(node.path)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenFolderMenu(node, e);
+        }}
+        onDoubleClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          window.getSelection()?.removeAllRanges();
+          onOpenFolderMenu(node, e);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -262,13 +282,16 @@ function SidebarFolderRow({
             e.stopPropagation();
             if (hasSubfolders) onToggleExpand(node.path, isOpen);
           }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+          }}
         >
           {isOpen ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
         </button>
         <span className="folder-icon" aria-hidden="true">
           {isSelected || isOpen ? <IconFolderOpen size={13} /> : <IconFolder size={13} />}
         </span>
-        <span className="tree-label" title={node.path}>
+        <span className="tree-label" title={`${node.path} — Right-click or double-click for actions`}>
           {node.name}
         </span>
         <span className="tree-count tabular">{node.file_count}</span>
@@ -286,6 +309,7 @@ function SidebarFolderRow({
               isFiltering={isFiltering}
               onToggleExpand={onToggleExpand}
               onSelectFolder={onSelectFolder}
+              onOpenFolderMenu={onOpenFolderMenu}
             />
           ))}
         </div>
@@ -320,7 +344,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     dismissToast,
     bumpDataVersion,
   } = useBrain();
-  const { route } = useRouter();
+  const { route, navigate } = useRouter();
 
   const [explorerMode, setExplorerMode] = useState<'tree' | 'folders'>('tree');
   const [filterText, setFilterText] = useState('');
@@ -330,6 +354,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [childSelection, setChildSelection] = useState<ChildPaneSelection>({ kind: 'recents' });
   const [enrollingBanner, setEnrollingBanner] = useState(false);
+  const [folderMenuTarget, setFolderMenuTarget] = useState<FolderContextTarget | null>(null);
+
+  const handleOpenFolderMenu = (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => {
+    setFolderMenuTarget(makeFolderTarget(folder, e));
+  };
 
   const effectiveZone = auth.is_owner ? zoneFilter : 'all';
   const isFiltering = deferredFilter.trim().length > 0;
@@ -468,9 +497,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </UiButton>
           </UiTooltip>
 
-          <Link to="/" className="brand-mark">
-            <span className="brand-glyph">B</span>
-            <span>Living Brain</span>
+          <Link to="/" className="brand-mark" aria-label="Living Brain Home">
+            <BrainLogo size={24} variant="lockup" />
           </Link>
 
           <nav className="topbar-nav" aria-label="Primary navigation">
@@ -792,6 +820,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     isFiltering={isFiltering}
                     onToggleExpand={toggleFolderExpand}
                     onSelectFolder={(path) => openSelection({ kind: 'folder', folderPath: path })}
+                    onOpenFolderMenu={handleOpenFolderMenu}
                   />
                 ))}
                 {rootFilesCount > 0 && (
@@ -865,6 +894,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           zoneFilter={effectiveZone}
           onSelect={openSelection}
           onClose={() => setChildPaneOpen(false)}
+          onOpenFolderMenu={handleOpenFolderMenu}
         />
 
         <main className="main-content">
@@ -909,6 +939,66 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      <FolderContextMenu
+        target={folderMenuTarget}
+        onClose={() => setFolderMenuTarget(null)}
+        onOpenFolder={(folderPath) => {
+          setExplorerMode('folders');
+          openSelection({ kind: 'folder', folderPath });
+        }}
+        onFolderRenamed={(oldPath, newPath) => {
+          setExpandedFolders((prev) => {
+            const next: Record<string, boolean> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (k === oldPath) next[newPath] = v;
+              else if (k.startsWith(`${oldPath}/`)) next[`${newPath}${k.slice(oldPath.length)}`] = v;
+              else next[k] = v;
+            }
+            return next;
+          });
+          setChildSelection((prev) => {
+            if (prev.kind !== 'folder') return prev;
+            if (prev.folderPath === oldPath) return { kind: 'folder', folderPath: newPath };
+            if (prev.folderPath.startsWith(`${oldPath}/`)) {
+              return { kind: 'folder', folderPath: `${newPath}${prev.folderPath.slice(oldPath.length)}` };
+            }
+            return prev;
+          });
+        }}
+        onFolderTrashed={(trashedPath, res) => {
+          setExpandedFolders((prev) => {
+            const next: Record<string, boolean> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (k !== trashedPath && !k.startsWith(`${trashedPath}/`)) {
+                next[k] = v;
+              }
+            }
+            return next;
+          });
+          if (
+            childSelection.kind === 'folder' &&
+            (childSelection.folderPath === trashedPath ||
+              childSelection.folderPath.startsWith(`${trashedPath}/`))
+          ) {
+            setChildSelection({ kind: 'recents' });
+            setChildPaneOpen(false);
+          }
+          if (route.name === 'note' || route.name === 'canvas') {
+            const activeSlug = route.slug;
+            const trashedMatched = res.trashed_items.some((item) => {
+              const fileBase = (item.original_rel_path.split('/').pop() || '').replace(
+                /\.(md|canvas)$/i,
+                '',
+              );
+              return slugify(fileBase) === activeSlug || slugify(item.title) === activeSlug;
+            });
+            if (trashedMatched) {
+              navigate('/');
+            }
+          }
+        }}
+      />
 
       {toasts.length > 0 && (
         <div className="toast-stack" role="status" aria-live="polite">

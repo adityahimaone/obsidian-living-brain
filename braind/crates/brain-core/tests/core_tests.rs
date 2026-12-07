@@ -1065,4 +1065,203 @@ async fn test_hygiene_scanner_four_categories_and_safety_invariants() {
     assert!(preview_vault_file(dir.path(), &db, "Keys/Untitled.md").is_err());
 }
 
+#[test]
+fn test_soft_delete_folder_and_rename_folder_safety_and_restore() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(BrainDb::open_in_memory().unwrap());
+    let store = SyncStore::new(dir.path().to_path_buf(), Arc::clone(&db));
+
+    // Seed protected dirs so we verify rejection even when they exist on disk
+    for protected in [
+        "_system",
+        "_system/_trash",
+        ".git",
+        ".obsidian",
+        ".stfolder",
+        "Keys",
+        "Finance",
+        "Notes/Keys",
+        "Notes/Finance",
+    ] {
+        fs::create_dir_all(dir.path().join(protected)).unwrap();
+    }
+
+    // 1. Strict rejection of empty/root/traversal/protected/vault-only folder paths
+    for bad in [
+        "",
+        "/",
+        "   ",
+        ".",
+        "..",
+        "foo/../bar",
+        "./foo",
+        "_system",
+        "_system/_trash",
+        ".git",
+        ".obsidian",
+        ".stfolder",
+        "Keys",
+        "Finance",
+        "Notes/Keys",
+        "Notes/Finance",
+    ] {
+        assert!(
+            store.soft_delete_folder(bad, &Actor::Web, None).is_err(),
+            "expected soft_delete_folder({bad:?}) to fail"
+        );
+        assert!(
+            store.rename_folder(bad, "SafeTarget", &Actor::Web).is_err(),
+            "expected rename_folder({bad:?}, SafeTarget) to fail"
+        );
+    }
+
+    // Nonexistent folder returns NotFound
+    assert!(matches!(
+        store.soft_delete_folder("DoesNotExist", &Actor::Web, None),
+        Err(brain_core::BrainError::NotFound(_))
+    ));
+
+    // 2. Deleting an empty folder cleanly
+    fs::create_dir_all(dir.path().join("EmptyFolder")).unwrap();
+    let empty_out = store
+        .soft_delete_folder("/EmptyFolder/", &Actor::Web, None)
+        .unwrap();
+    assert_eq!(empty_out.folder_path, "EmptyFolder");
+    assert_eq!(empty_out.trashed_count, 0);
+    assert_eq!(empty_out.removed_empty_dirs, 1);
+    assert!(!dir.path().join("EmptyFolder").exists());
+
+    // 3. Nested folder with multiple .md + .canvas files
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "Work/Sub/alpha.md".into(),
+            content: "# Alpha\n\nFirst nested note.\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "Work/beta.md".into(),
+            content: "# Beta\n\nSecond note.\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    fs::write(
+        dir.path().join("Work/Sub/board.canvas"),
+        r#"{"nodes":[],"edges":[]}"#,
+    )
+    .unwrap();
+
+    let trash_out = store
+        .soft_delete_folder("Work", &Actor::Web, None)
+        .unwrap();
+    assert_eq!(trash_out.folder_path, "Work");
+    assert_eq!(trash_out.trashed_count, 3);
+    assert_eq!(trash_out.trashed_items.len(), 3);
+    assert_eq!(trash_out.removed_empty_dirs, 2); // Work/Sub + Work
+    assert!(!dir.path().join("Work").exists());
+    assert!(
+        trash_out
+            .trashed_items
+            .iter()
+            .all(|item| item.reason == "folder_delete:Work")
+    );
+    assert!(
+        db.get_note_by_path("Work/Sub/alpha.md", &AccessScope::Owner)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_note_by_path("Work/beta.md", &AccessScope::Owner)
+            .unwrap()
+            .is_none()
+    );
+
+    // Restore all trashed files -> brings folder and notes back cleanly!
+    for item in &trash_out.trashed_items {
+        store.restore_trashed_item(&item.id, &Actor::Web).unwrap();
+    }
+    assert!(dir.path().join("Work/Sub/alpha.md").exists());
+    assert!(dir.path().join("Work/beta.md").exists());
+    assert!(dir.path().join("Work/Sub/board.canvas").exists());
+    assert!(
+        db.get_note_by_path("Work/Sub/alpha.md", &AccessScope::Owner)
+            .unwrap()
+            .is_some()
+    );
+
+    // 4. Folder containing a protected Keys/ subfolder: never trashes Keys/secret.md and never removes non-empty dirs
+    fs::create_dir_all(dir.path().join("Mixed/Keys")).unwrap();
+    fs::write(dir.path().join("Mixed/Keys/secret.md"), "top secret").unwrap();
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "Mixed/normal.md".into(),
+            content: "# Normal\n\nSafe to trash.\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    let mixed_out = store
+        .soft_delete_folder("Mixed", &Actor::Web, Some("cleanup"))
+        .unwrap();
+    assert_eq!(mixed_out.trashed_count, 1);
+    assert_eq!(mixed_out.trashed_items[0].reason, "cleanup");
+    assert_eq!(mixed_out.removed_empty_dirs, 0);
+    assert!(dir.path().join("Mixed/Keys/secret.md").exists());
+    assert!(!dir.path().join("Mixed/normal.md").exists());
+
+    // 5. Folder rename: moves nested files, updates SQLite & rewrites path-qualified wikilinks, rejects collisions
+    store
+        .write_note_atomic(WriteRequest {
+            rel_path: "50-Daily/today.md".into(),
+            content: "# Today\n\nRef [[Work/Sub/alpha]] and [[Work/beta]].\n".into(),
+            base_sha256: None,
+            actor: Actor::Web,
+            ensure_id: true,
+        })
+        .unwrap();
+    fs::create_dir_all(dir.path().join("AlreadyExists")).unwrap();
+    assert!(matches!(
+        store.rename_folder("Work", "AlreadyExists", &Actor::Web),
+        Err(brain_core::BrainError::Conflict(_))
+    ));
+    assert!(
+        store.rename_folder("Work", "Work/Sub/Child", &Actor::Web).is_err(),
+        "cannot rename folder into itself"
+    );
+
+    let rename_out = store
+        .rename_folder("Work", "Projects/WorkV2", &Actor::Web)
+        .unwrap();
+    assert_eq!(rename_out.old_path, "Work");
+    assert_eq!(rename_out.new_path, "Projects/WorkV2");
+    assert_eq!(rename_out.moved_files, 3);
+    assert_eq!(rename_out.rewritten_links_count, 2);
+    assert!(!dir.path().join("Work").exists());
+    assert!(dir.path().join("Projects/WorkV2/Sub/alpha.md").exists());
+    assert!(dir.path().join("Projects/WorkV2/beta.md").exists());
+    assert!(dir.path().join("Projects/WorkV2/Sub/board.canvas").exists());
+
+    let daily = store.read_raw_file("50-Daily/today.md").unwrap();
+    assert!(daily.contains("[[Projects/WorkV2/Sub/alpha]]"));
+    assert!(daily.contains("[[Projects/WorkV2/beta]]"));
+
+    let alpha = db
+        .get_note_by_path("Projects/WorkV2/Sub/alpha.md", &AccessScope::Owner)
+        .unwrap()
+        .expect("moved alpha indexed");
+    assert_eq!(alpha.backlink_count, 1);
+    assert!(
+        db.get_note_by_path("Work/Sub/alpha.md", &AccessScope::Owner)
+            .unwrap()
+            .is_none()
+    );
+}
+
+
 

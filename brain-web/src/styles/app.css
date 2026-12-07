@@ -266,26 +266,37 @@ select:focus-visible,
 .lock-brand-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 14px;
+  gap: 12px;
+  margin-bottom: 16px;
 }
 
-.lock-brand-glyph {
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--ink);
-  color: var(--bg);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 700;
+.lock-brand-logo {
+  flex-shrink: 0;
+  color: var(--ink);
+  filter: drop-shadow(0 2px 6px rgba(22, 22, 20, 0.08));
+}
+
+[data-theme='dark'] .lock-brand-logo {
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.36));
+}
+
+.lock-brand-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lock-brand-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--ink);
 }
 
 .lock-brand-meta {
-  font-size: 11px;
+  font-size: 10.5px;
   letter-spacing: 0.08em;
   color: var(--ink-3);
 }
@@ -760,25 +771,36 @@ select:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 6px;
+  padding: 3px 6px;
   border-radius: var(--radius-sm);
   font-weight: 600;
   letter-spacing: -0.02em;
   white-space: nowrap;
+  color: var(--ink);
+  transition: opacity 140ms ease, transform 140ms var(--ease-out);
 }
 
-.brand-glyph {
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--ink);
-  color: var(--bg);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
+.brand-mark:active {
+  transform: scale(0.97);
+}
+
+.brain-logo-svg {
+  display: block;
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+.brain-logo-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brain-logo-wordmark {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
 }
 
 .topbar-nav {
@@ -2828,6 +2850,8 @@ select:focus-visible,
   font-size: 11px;
   cursor: pointer;
   max-width: 136px;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 140ms var(--ease-out);
 }
 
@@ -3348,6 +3372,8 @@ select:focus-visible,
   color: var(--ink-2);
   font-size: 11px;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 140ms var(--ease-out);
 }
 
@@ -3375,6 +3401,8 @@ select:focus-visible,
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background-color 110ms ease, border-color 110ms ease;
 }
 
@@ -4005,6 +4033,15 @@ select:focus-visible,
     background: var(--surface-hover);
   }
 
+  .folder-ctx-item:hover:not(:disabled) {
+    background: var(--surface-hover);
+  }
+
+  .folder-ctx-item.is-danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
   .ui-password-toggle:hover {
     color: var(--ink);
   }
@@ -4247,11 +4284,134 @@ select:focus-visible,
 }
 
 /* ==========================================================================
+   Folder Context Menu (Right-Click & Double-Click, Viewport-Clamped)
+   ========================================================================== */
+@keyframes folder-ctx-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.folder-ctx-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 228px;
+  max-width: 288px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: folder-ctx-enter 140ms var(--ease-out) both;
+}
+
+.folder-ctx-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-2);
+}
+
+.folder-ctx-head-icon {
+  flex-shrink: 0;
+  color: var(--ink-3);
+}
+
+.folder-ctx-path {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-ctx-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-3);
+}
+
+.folder-ctx-list {
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.folder-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease,
+    transform 140ms var(--ease-out);
+}
+
+.folder-ctx-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--surface-hover);
+}
+
+.folder-ctx-item:active {
+  transform: scale(0.97);
+}
+
+.folder-ctx-item.is-danger {
+  color: var(--danger);
+}
+
+.folder-ctx-item.is-danger:focus-visible {
+  background: var(--danger-soft);
+}
+
+.folder-ctx-divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+
+.folder-trash-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink);
+}
+
+/* ==========================================================================
    Reduced Motion (Tiered: preserve opacity clarity, strip movement/scale)
    ========================================================================== */
 @media (prefers-reduced-motion: reduce) {
   .spin,
-  .dither-skeleton {
+  .dither-skeleton,
+  .folder-ctx-menu {
     animation: none !important;
   }
 
@@ -4295,7 +4455,9 @@ select:focus-visible,
   .toast-action-btn:active,
   .child-subchip:active,
   .miller-crumb:active,
-  .miller-quick-pill:active {
+  .miller-quick-pill:active,
+  .brand-mark:active,
+  .folder-ctx-item:active {
     transform: none;
   }
 }

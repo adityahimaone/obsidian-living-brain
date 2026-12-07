@@ -28,5 +28,6 @@ pub use hygiene::{
 };
 pub use jev::{JevClient, JevDecision, JevFeedbackEntry, JevHygieneScore, JevJudgment};
 pub use sync_store::{
-    RenameOutcome, RestoreOutcome, SoftDeleteOutcome, SyncStore, WriteOutcome, WriteRequest,
+    FolderRenameOutcome, FolderTrashOutcome, MovedFolderFile, RenameOutcome, RestoreOutcome,
+    SoftDeleteOutcome, SyncStore, WriteOutcome, WriteRequest,
 };

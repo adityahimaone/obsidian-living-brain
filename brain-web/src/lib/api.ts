@@ -10,7 +10,9 @@ import type {
   EmptyTrashResponse,
   FolderFileItem,
   FolderNode,
+  FolderRenameResponse,
   FoldersResponse,
+  FolderTrashResponse,
   GraphResponse,
   HygieneCandidate,
   HygieneDuplicateGroup,
@@ -1206,6 +1208,55 @@ export const brainApi = {
       moved_count: Number(raw.moved_count ?? moved.length),
       moved,
       failed,
+    };
+  },
+
+  async trashFolder(path: string, reason?: string): Promise<FolderTrashResponse> {
+    if (IS_DEMO_MODE) {
+      return {
+        ok: true,
+        folder_path: path,
+        trashed_count: 0,
+        removed_empty_dirs: 1,
+        trashed_items: [],
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/folders/trash', {
+      method: 'POST',
+      body: JSON.stringify(reason ? { path, reason } : { path }),
+    });
+    const trashed_items = asArray<Record<string, unknown>>(raw.trashed_items ?? raw.trashed).map(
+      normalizeTrashedItem,
+    );
+    return {
+      ok: Boolean(raw.ok ?? true),
+      folder_path: String(raw.folder_path ?? path),
+      trashed_count: Number(raw.trashed_count ?? trashed_items.length),
+      removed_empty_dirs: Number(raw.removed_empty_dirs ?? 0),
+      trashed_items,
+    };
+  },
+
+  async renameFolder(oldPath: string, newPath: string): Promise<FolderRenameResponse> {
+    if (IS_DEMO_MODE) {
+      return {
+        ok: true,
+        old_path: oldPath,
+        new_path: newPath,
+        moved_files: 0,
+        rewritten_links_count: 0,
+      };
+    }
+    const raw = await fetchJson<Record<string, unknown>>('/api/folders/rename', {
+      method: 'POST',
+      body: JSON.stringify({ old_path: oldPath, new_path: newPath }),
+    });
+    return {
+      ok: Boolean(raw.ok ?? true),
+      old_path: String(raw.old_path ?? oldPath),
+      new_path: String(raw.new_path ?? newPath),
+      moved_files: Number(raw.moved_files ?? 0),
+      rewritten_links_count: Number(raw.rewritten_links_count ?? 0),
     };
   },
 

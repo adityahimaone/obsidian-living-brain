@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { BrainProvider, useBrain } from '@/context/BrainContext';
 import { RouterProvider } from '@/lib/router';
 import type { SsrNotePayload } from '@/types/brain';
+import { BrainLogo } from '@/components/BrainLogo';
 import { LockScreen } from '@/components/LockScreen';
 import { DitherSkeleton } from '@/components/DitherSurface';
 
@@ -11,9 +12,7 @@ function BootPlaceholder({ label }: { label: string }) {
   return (
     <div className="vault-boot-screen" aria-label={label}>
       <div className="vault-boot-card">
-        <span className="lock-brand-glyph" aria-hidden="true">
-          B
-        </span>
+        <BrainLogo size={36} variant="mark" />
         <DitherSkeleton height={10} width={160} />
       </div>
     </div>

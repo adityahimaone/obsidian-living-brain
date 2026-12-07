@@ -10,6 +10,11 @@ import {
   RenameNoteDialog,
   TrashNoteDialog,
 } from '@/components/NoteActionModals';
+import {
+  FolderContextMenu,
+  makeFolderTarget,
+  type FolderContextTarget,
+} from '@/components/FolderContextMenu';
 import { DitherSkeleton } from '@/components/DitherSurface';
 import { UiButton, UiTooltip } from '@/components/ui';
 import {
@@ -135,12 +140,20 @@ export default function MillerBrowserPage() {
   const [previewNote, setPreviewNote] = useState<NoteDetail | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  // CRUD modals
+  // CRUD modals & folder context menu
   const [createOpen, setCreateOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<FolderFileItem | null>(null);
   const [moveTarget, setMoveTarget] = useState<FolderFileItem | null>(null);
   const [trashTarget, setTrashTarget] = useState<FolderFileItem | null>(null);
   const [trashBusy, setTrashBusy] = useState(false);
+  const [folderMenuTarget, setFolderMenuTarget] = useState<FolderContextTarget | null>(null);
+
+  const openFolderContextMenu = (folder: FolderNode, e: React.MouseEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.getSelection()?.removeAllRanges();
+    setFolderMenuTarget(makeFolderTarget(folder, e));
+  };
 
   const trackRef = useRef<HTMLDivElement>(null);
 
@@ -611,7 +624,11 @@ export default function MillerBrowserPage() {
                                 className={`miller-quick-pill ${
                                   folderTrail[0] === qf.path ? 'active' : ''
                                 }`}
+                                data-folder-path={qf.path}
+                                title={`${qf.path} — Right-click or double-click for actions`}
                                 onClick={() => commitNavigation([qf.path], null, 1)}
+                                onContextMenu={(e) => openFolderContextMenu(qf, e)}
+                                onDoubleClick={(e) => openFolderContextMenu(qf, e)}
                               >
                                 <IconFolder size={11} />
                                 <span>{qf.name}</span>
@@ -678,12 +695,18 @@ export default function MillerBrowserPage() {
                               className={`miller-row ${isSelected ? 'selected' : ''} ${
                                 isFocused ? 'focused' : ''
                               }`}
+                              data-folder-path={entry.folder.path}
                               onClick={() => selectEntryInColumn(col.depth, entry, idx)}
+                              onContextMenu={(e) => openFolderContextMenu(entry.folder, e)}
+                              onDoubleClick={(e) => openFolderContextMenu(entry.folder, e)}
                             >
                               <span className="miller-row-icon">
                                 {isSelected ? <IconFolderOpen size={13} /> : <IconFolder size={13} />}
                               </span>
-                              <span className="miller-row-label" title={entry.folder.path}>
+                              <span
+                                className="miller-row-label"
+                                title={`${entry.folder.path} — Right-click or double-click for actions`}
+                              >
                                 {entry.folder.name}
                               </span>
                               <span className="miller-row-meta mono tabular">
@@ -923,12 +946,52 @@ export default function MillerBrowserPage() {
         <span>
           <kbd className="kbd">←</kbd> <kbd className="kbd">→</kbd> Columns ·{' '}
           <kbd className="kbd">↑</kbd> <kbd className="kbd">↓</kbd> Select ·{' '}
-          <kbd className="kbd">Enter</kbd> Open · <kbd className="kbd">E</kbd> Edit
+          <kbd className="kbd">Enter</kbd> Open · <kbd className="kbd">E</kbd> Edit ·{' '}
+          Right-click / 2×Click folder for actions
         </span>
         <span className="tabular">
           {folders ? `${folders.total_notes.toLocaleString()} notes · ${folders.total_canvases} canvases` : ''}
         </span>
       </div>
+
+      <FolderContextMenu
+        target={folderMenuTarget}
+        onClose={() => setFolderMenuTarget(null)}
+        onOpenFolder={(folderPath) => {
+          const parts = folderPath.split('/').filter(Boolean);
+          const trail: string[] = [];
+          for (let i = 0; i < parts.length; i++) {
+            trail.push(parts.slice(0, i + 1).join('/'));
+          }
+          commitNavigation(trail, null, trail.length);
+        }}
+        onFolderRenamed={(oldPath, newPath) => {
+          setFolderTrail((prev) =>
+            prev.map((seg) => {
+              if (seg === oldPath) return newPath;
+              if (seg.startsWith(`${oldPath}/`)) return `${newPath}${seg.slice(oldPath.length)}`;
+              return seg;
+            }),
+          );
+          if (selectedFile && selectedFile.rel_path.startsWith(`${oldPath}/`)) {
+            setSelectedFile(null);
+            setPreviewNote(null);
+          }
+        }}
+        onFolderTrashed={(trashedPath) => {
+          setFolderTrail((prev) => {
+            const next = prev.filter(
+              (seg) => seg !== trashedPath && !seg.startsWith(`${trashedPath}/`),
+            );
+            setActiveColIdx(next.length);
+            return next;
+          });
+          if (selectedFile && selectedFile.rel_path.startsWith(`${trashedPath}/`)) {
+            setSelectedFile(null);
+            setPreviewNote(null);
+          }
+        }}
+      />
 
       {auth.is_owner && (
         <>
