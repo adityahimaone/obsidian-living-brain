@@ -22,7 +22,7 @@ param(
     [string]$Token,
 
     [Parameter(Mandatory = $false)]
-    [string]$ServerUrl = "http://100.80.220.71:8787",
+    [string]$ServerUrl = "http://100.x.y.z:8787",
 
     [Parameter(Mandatory = $false)]
     [string]$DeviceName,
