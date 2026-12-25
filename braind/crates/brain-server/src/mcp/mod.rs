@@ -235,7 +235,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "namespace": { "type": "string", "description": "Allowed write namespace prefix (e.g. '40-Agents/Memory')" },
                     "filename": { "type": "string", "description": "Markdown filename (e.g. 'rust-sync-notes.md')" },
                     "content": { "type": "string", "description": "Markdown body or full note content" },
-                    "frontmatter": { "type": "object", "description": "Optional frontmatter fields (title, tree_path, tags, note_type, source_run, confidence)" }
+                    "frontmatter": { "type": "object", "description": "Optional frontmatter fields (title, tree_path, tags, note_type, source_run, confidence)" },
+                    "expected_sha256": { "type": "string", "description": "Optional. Write only if the file still has this SHA-256: the `content_sha256` from get_note. An empty string requires that the file does not exist yet. On a mismatch nothing is written and the error starts with 'sha256 mismatch'. Without it the file is replaced." }
                 }
             }
         },
@@ -382,7 +383,8 @@ async fn dispatch_tool(state: &AppState, agent: &AgentConfig, name: &str, args: 
                 "title": note.title,
                 "security_zone": note.security_zone.as_str(),
                 "tree_path": note.tree_path,
-                "content_sha256": note.content_sha256,
+                // Hash of the `markdown` returned here: the index can lag behind the file.
+                "content_sha256": brain_core::sync_store::sha256_hex(raw_markdown.as_bytes()),
                 "frontmatter": frontmatter,
                 "markdown": raw_markdown,
             });
@@ -477,6 +479,12 @@ async fn handle_write_memory(state: &AppState, agent: &AgentConfig, args: &Value
         return tool_err("missing required argument `content`");
     };
 
+    let expected_sha256 = match args.get("expected_sha256") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(sha)) => Some(sha.as_str()),
+        Some(_) => return tool_err("`expected_sha256` must be a string"),
+    };
+
     let ns_clean = namespace.trim().trim_matches('/');
     let mut fname_clean = filename.trim().trim_start_matches('/').to_string();
     if !fname_clean.ends_with(".md") {
@@ -549,14 +557,21 @@ async fn handle_write_memory(state: &AppState, agent: &AgentConfig, args: &Value
     };
 
     let actor = Actor::Agent(agent.id.clone());
-    let outcome = match state.store.write_note_atomic(WriteRequest {
+    let request = WriteRequest {
         rel_path: rel_path.clone(),
-        content: full_md.clone(),
+        content: full_md,
         base_sha256: None,
         actor: actor.clone(),
         ensure_id: true,
-    }) {
+    };
+    let written = match expected_sha256 {
+        Some(expected) => state.store.write_note_if_unchanged(request, expected),
+        None => state.store.write_note_atomic(request),
+    };
+    let outcome = match written {
         Ok(o) => o,
+        // Callers match on the leading "sha256 mismatch", so it goes out unwrapped.
+        Err(brain_core::BrainError::Conflict(message)) => return tool_err(message),
         Err(err) => return tool_err(format!("write_memory failed: {err}")),
     };
 
