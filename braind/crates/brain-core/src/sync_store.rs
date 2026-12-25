@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,8 @@ pub struct SyncStore {
     vault_dir: PathBuf,
     db: Arc<BrainDb>,
     taxonomy_path: Option<PathBuf>,
+    /// Serializes note writes so a version check and the write that follows it are one step.
+    write_lock: Arc<Mutex<()>>,
 }
 
 type RawLinks = Vec<(String, String)>;
@@ -169,6 +171,7 @@ impl SyncStore {
             vault_dir,
             db,
             taxonomy_path: None,
+            write_lock: Arc::default(),
         }
     }
 
@@ -305,6 +308,38 @@ impl SyncStore {
     /// - Auto-Fork to `_system/_conflicts/<slug>.<UTC>.<actor>.conflict.md`
     /// - Automatic indexing + `sync_log` append
     pub fn write_note_atomic(&self, req: WriteRequest) -> BrainResult<WriteOutcome> {
+        let _guard = self.lock_writes();
+        self.write_note_locked(req)
+    }
+
+    /// `write_note_atomic` that refuses with `BrainError::Conflict` unless the file on disk still
+    /// hashes to `expected_sha256` (hex). An empty string requires that the file does not exist.
+    pub fn write_note_if_unchanged(
+        &self,
+        req: WriteRequest,
+        expected_sha256: &str,
+    ) -> BrainResult<WriteOutcome> {
+        let rel_path = Self::sanitize_rel_path(&req.rel_path)?;
+        let _guard = self.lock_writes();
+        let current = match fs::read(self.vault_dir.join(&rel_path)) {
+            Ok(bytes) => sha256_hex(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err.into()),
+        };
+        if !current.eq_ignore_ascii_case(expected_sha256) {
+            return Err(BrainError::Conflict(format!(
+                "sha256 mismatch: `{rel_path}` changed since it was read; nothing was written"
+            )));
+        }
+        self.write_note_locked(req)
+    }
+
+    fn lock_writes(&self) -> MutexGuard<'_, ()> {
+        // The lock guards no data, so a panic in another writer leaves nothing to repair.
+        self.write_lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_note_locked(&self, req: WriteRequest) -> BrainResult<WriteOutcome> {
         let rel_path = Self::sanitize_rel_path(&req.rel_path)?;
 
         // 1. Hard block vault-only and trash paths before touching disk or SQLite

@@ -561,6 +561,57 @@ async fn mcp_tools_scoped_writes_staged_proposals_and_audit() {
     let commits = h.state.git.recent_commits(5).await.unwrap();
     assert!(commits.iter().any(|c| c.message.contains("agent(antigravity)")));
 
+    // 3b. expected_sha256 refuses to replace a file that changed since it was read
+    let path = h.vault_dir.join("40-Agents/Memory/lesson-rust-tls.md");
+    let call = |name: &'static str, arguments: Value| {
+        let request = http
+            .post(format!("{}/mcp", h.tailnet_url))
+            .bearer_auth("ag-token-123")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }));
+        async move {
+            let response: Value = request.send().await.unwrap().json().await.unwrap();
+            response["result"].clone()
+        }
+    };
+    let write = |filename: &'static str, body: &'static str, expected: &str| {
+        call(
+            "write_memory",
+            json!({
+                "namespace": "40-Agents/Memory",
+                "filename": filename,
+                "content": body,
+                "expected_sha256": expected
+            }),
+        )
+    };
+    let read = || call("get_note", json!({ "id_or_slug": "40-Agents/Memory/lesson-rust-tls.md" }));
+    let seen = read().await["structuredContent"]["content_sha256"].as_str().unwrap().to_string();
+
+    // The owner edits the file behind braind's back.
+    fs::write(&path, format!("{written_md}\nEdited by the owner.\n")).unwrap();
+    for stale in [seen.as_str(), ""] {
+        let res = write("lesson-rust-tls.md", "Overwritten", stale).await;
+        assert_eq!(res["isError"], true);
+        assert!(res["content"][0]["text"].as_str().unwrap().starts_with("sha256 mismatch"));
+    }
+    assert!(fs::read_to_string(&path).unwrap().contains("Edited by the owner."));
+
+    // get_note hashes the file it returns, so a fresh read is enough to write again.
+    let fresh = read().await["structuredContent"]["content_sha256"].as_str().unwrap().to_string();
+    let res = write("lesson-rust-tls.md", "Replaced on purpose", &fresh).await;
+    assert_eq!(res["isError"], false);
+    assert!(fs::read_to_string(&path).unwrap().contains("Replaced on purpose"));
+
+    // An empty string creates a new file, and a hash never matches a missing one.
+    assert_eq!(write("guard-new.md", "New", &fresh).await["isError"], true);
+    assert!(!h.vault_dir.join("40-Agents/Memory/guard-new.md").exists());
+    assert_eq!(write("guard-new.md", "New", "").await["isError"], false);
+
     // 4. write_memory outside allowed namespace is DENIED
     let denied_write: Value = http
         .post(format!("{}/mcp", h.tailnet_url))
