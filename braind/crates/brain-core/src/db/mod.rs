@@ -1417,6 +1417,16 @@ impl BrainDb {
     }
 
     /// Global zone-filtered knowledge graph (zero private nodes or edges in Public scope).
+    /// Note id to the day it last changed (`YYYY-MM-DD`).
+    pub fn note_updated_days(&self) -> BrainResult<HashMap<String, String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT id, substr(updated_at, 1, 10) FROM notes")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn get_graph(
         &self,
         access: &AccessScope,
@@ -3463,7 +3473,6 @@ fn row_to_device_status(
     let stored_seq: i64 = r.get(4)?;
     let stored_synced: usize = r.get::<_, i64>(5)?.max(0) as usize;
     let stored_total: usize = r.get::<_, i64>(6)?.max(0) as usize;
-    let stored_pct: u8 = r.get::<_, i64>(7)?.clamp(0, 100) as u8;
     let stored_state: String = r.get(8)?;
     let pending_ops: usize = r.get::<_, i64>(9)?.max(0) as usize;
     let app_version: Option<String> = r.get(10)?;
@@ -3499,35 +3508,33 @@ fn row_to_device_status(
     } else {
         vault_total
     };
+    // Being reachable in Tailscale says nothing about Obsidian, so it gets its own words.
+    let never = stored_seq == 0 && app_version.is_none() && !is_ws_connected;
+    let up_to_date = stored_seq >= head_seq && pending_ops == 0;
     let eff_state = if stored_state == "conflict" {
-        "conflict".to_string()
-    } else if stored_state == "syncing" && (is_ws_connected || is_tailscale_online) {
-        "syncing".to_string()
-    } else if !is_ws_connected && !is_tailscale_online {
-        "offline".to_string()
-    } else if stored_seq >= head_seq && pending_ops == 0 && (stored_synced == 0 || stored_synced >= eff_total) {
-        "synced".to_string()
+        "conflict"
+    } else if never {
+        "never"
+    } else if is_ws_connected && stored_state == "syncing" {
+        "syncing"
+    } else if is_ws_connected {
+        if up_to_date { "synced" } else { "behind" }
+    } else if is_tailscale_online {
+        "idle"
     } else {
-        "behind".to_string()
-    };
+        "offline"
+    }
+    .to_string();
 
-    let progress_pct = if eff_state == "synced" {
-        100
-    } else if (stored_synced > 0 && eff_total > 0) || (stored_seq > 0 && head_seq > 0) {
-        compute_sync_progress_pct(
-            stored_seq,
-            head_seq,
-            stored_synced,
-            eff_total,
-            pending_ops,
-            &eff_state,
-        )
-    } else if stored_pct > 0 {
-        stored_pct
-    } else {
-        0
+    // The plugin's own file total is not the hub's, so only a running sync uses file counts.
+    let progress_pct = match eff_state.as_str() {
+        "never" => 0,
+        "synced" => 100,
+        "syncing" => compute_sync_progress_pct(
+            stored_seq, head_seq, stored_synced, eff_total, pending_ops, "syncing",
+        ),
+        _ => compute_sync_progress_pct(stored_seq, head_seq, 0, 0, pending_ops, &eff_state),
     };
-
     Ok(DeviceSyncStatus {
         device_id,
         device_name,

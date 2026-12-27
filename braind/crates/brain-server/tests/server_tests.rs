@@ -89,6 +89,7 @@ async fn spawn_harness() -> TestHarness {
                 write_prefixes: vec!["00-Inbox/".to_string(), "40-Agents/Memory/".to_string()],
                 can_propose: true,
                 rate_limit_rpm: 120,
+                can_request_sync: false,
             },
             AgentConfig {
                 id: "stockpick-bot".to_string(),
@@ -97,6 +98,7 @@ async fn spawn_harness() -> TestHarness {
                 write_prefixes: vec!["40-Agents/Stockpick-Daily/".to_string()],
                 can_propose: false,
                 rate_limit_rpm: 120,
+                can_request_sync: false,
             },
             AgentConfig {
                 id: "brain-companion".to_string(),
@@ -105,8 +107,13 @@ async fn spawn_harness() -> TestHarness {
                 write_prefixes: vec!["*".to_string()],
                 can_propose: true,
                 rate_limit_rpm: 600,
+                can_request_sync: true,
             },
         ],
+        devices: vec![brain_core::config::DeviceToken {
+            id: "mac".to_string(),
+            token: "mac-device-token".to_string(),
+        }],
         ..BrainConfig::default()
     };
 
@@ -2212,3 +2219,151 @@ async fn batched_folder_trash_single_sse_and_bulk_restore_endpoint() {
 }
 
 
+
+async fn mcp_call(h: &TestHarness, token: &str, name: &str, args: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("{}/mcp", h.tailnet_url))
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["result"]
+        .clone()
+}
+
+fn payload(result: &Value) -> Value {
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn sync_and_plugin_routes_are_for_devices_and_the_owner_only() {
+    let h = spawn_harness().await;
+    let http = reqwest::Client::new();
+    let get = |path: &str, token: &str| {
+        http.get(format!("{}{path}", h.tailnet_url)).bearer_auth(token).send()
+    };
+    for path in [
+        "/sync/changes?since=0",
+        "/sync/file?path=30-Knowledge/Dev/public-guide.md",
+        "/sync/manifest",
+        "/api/plugin/proposals",
+        "/api/plugin/devices",
+    ] {
+        for agent in ["ag-token-123", "sp-token-456"] {
+            assert_eq!(get(path, agent).await.unwrap().status(), 403, "{path} {agent}");
+        }
+        for allowed in ["mac-device-token", "companion-token-789", "test-owner-secret"] {
+            assert_eq!(get(path, allowed).await.unwrap().status(), 200, "{path} {allowed}");
+        }
+    }
+    let mcp = http
+        .post(format!("{}/mcp", h.tailnet_url))
+        .bearer_auth("mac-device-token")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp.status(), 403);
+    assert!(
+        tokio_tungstenite::connect_async(format!("{}/sync/ws?token=ag-token-123", h.tailnet_ws_url))
+            .await
+            .is_err()
+    );
+
+    // The same refusal when the token comes in the first frame.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/sync/ws", h.tailnet_ws_url))
+        .await
+        .unwrap();
+    ws.send(WsMsg::Text(json!({ "type": "auth", "token": "ag-token-123" }).to_string().into()))
+        .await
+        .unwrap();
+    let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(reply.contains("\"type\":\"error\""), "{reply}");
+}
+
+#[tokio::test]
+async fn catch_up_pages_and_manifest_lists_what_a_device_should_hold() {
+    let h = spawn_harness().await;
+    let http = reqwest::Client::new();
+    for i in 0..5 {
+        h.state
+            .store
+            .write_note_atomic(brain_core::WriteRequest {
+                rel_path: format!("00-Inbox/n{i}.md"),
+                content: format!("# Note {i}\n"),
+                base_sha256: None,
+                actor: brain_core::Actor::Human("test".into()),
+                ensure_id: true,
+            })
+            .unwrap();
+    }
+    let get = async |path: String| -> Value {
+        http.get(format!("{}{path}", h.tailnet_url))
+            .bearer_auth("mac-device-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let (mut since, mut pages, mut seen) = (0, 0, Vec::new());
+    loop {
+        let page = get(format!("/sync/changes?since={since}&limit=2")).await;
+        for c in page["changes"].as_array().unwrap() {
+            if let Some(content) = c["content"].as_str() {
+                assert_eq!(c["content_sha256"], sha256_hex(content.as_bytes()));
+            }
+            seen.push(c["rel_path"].as_str().unwrap().to_string());
+        }
+        since = page["next_since"].as_i64().unwrap();
+        pages += 1;
+        assert!(pages < 20);
+        if page["has_more"] != true {
+            assert_eq!(page["latest_seq"].as_i64().unwrap(), since);
+            break;
+        }
+    }
+    for i in 0..5 {
+        assert!(seen.contains(&format!("00-Inbox/n{i}.md")));
+    }
+
+    let manifest = get("/sync/manifest".to_string()).await;
+    let paths: Vec<&str> = manifest["files"].as_array().unwrap().iter().map(|f| f["rel_path"].as_str().unwrap()).collect();
+    assert!(paths.contains(&"00-Inbox/n0.md"));
+    assert!(paths.iter().all(|p| !p.starts_with("Keys/") && !p.starts_with("Finance/") && !p.starts_with('.') && !p.starts_with("_system/_trash")));
+}
+
+#[tokio::test]
+async fn vault_tools_give_map_and_status_within_the_read_prefixes() {
+    let h = spawn_harness().await;
+
+    let map = payload(&mcp_call(&h, "ag-token-123", "vault_map", json!({})).await);
+    assert_eq!(map["notes"].as_array().unwrap().len(), 3);
+    assert_eq!(map["links"].as_array().unwrap().len(), 2);
+    let again = payload(&mcp_call(&h, "ag-token-123", "vault_map", json!({ "since": map["version"] })).await);
+    assert_eq!(again["unchanged"], true);
+
+    let narrow = payload(&mcp_call(&h, "sp-token-456", "vault_map", json!({})).await);
+    assert_eq!(narrow["notes"].as_array().unwrap().len(), 0);
+    assert_eq!(narrow["folders"].as_array().unwrap().len(), 0);
+
+    let tailscale = parse_tailscale_status_json(
+        r#"{"Self":{"ID":"a","HostName":"hub","OS":"linux","TailscaleIPs":["100.64.0.1"],"Online":true},
+            "Peer":{"k":{"ID":"b","HostName":"pc","OS":"windows","TailscaleIPs":["100.64.0.2"],"Online":true}}}"#,
+    )
+    .unwrap();
+    sync_tailscale_peers_into_db(&h.state, &tailscale);
+    let status = mcp_call(&h, "ag-token-123", "vault_status", json!({})).await;
+    assert!(!status["content"][0]["text"].as_str().unwrap().contains("100.64"));
+    let pc = payload(&status)["devices"].as_array().unwrap().iter().find(|d| d["name"] == "pc").unwrap().clone();
+    assert_eq!(pc["state"], "never");
+
+    let denied = mcp_call(&h, "ag-token-123", "request_sync", json!({})).await;
+    assert_eq!(denied["isError"], true);
+    let asked = mcp_call(&h, "companion-token-789", "request_sync", json!({})).await;
+    assert_eq!(asked["isError"], false);
+}

@@ -53,6 +53,16 @@ pub struct BrainConfig {
     pub jev_dry_run: bool,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
+    /// One token per Obsidian device. Only these, the owner token and the `brain-companion`
+    /// entry may use `/sync/*` and `/api/plugin/*`. Remove an entry and restart to revoke it.
+    #[serde(default)]
+    pub devices: Vec<DeviceToken>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceToken {
+    pub id: String,
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +77,9 @@ pub struct AgentConfig {
     pub can_propose: bool,
     #[serde(default = "default_rate_limit_rpm")]
     pub rate_limit_rpm: u32,
+    /// May call the `request_sync` MCP tool.
+    #[serde(default)]
+    pub can_request_sync: bool,
 }
 
 fn default_vault_dir() -> PathBuf {
@@ -130,6 +143,7 @@ impl Default for BrainConfig {
             git_debounce_secs: default_git_debounce_secs(),
             jev_dry_run: false,
             agents: Vec::new(),
+            devices: Vec::new(),
         }
     }
 }
@@ -248,6 +262,12 @@ impl BrainConfig {
         self.agents
             .iter()
             .find(|a| !a.token.is_empty() && constant_time_eq(a.token.as_bytes(), token.as_bytes()))
+    }
+
+    pub fn find_device_by_token(&self, token: &str) -> Option<&DeviceToken> {
+        self.devices
+            .iter()
+            .find(|d| !d.token.is_empty() && constant_time_eq(d.token.as_bytes(), token.as_bytes()))
     }
 
     pub fn find_agent_by_id(&self, id: &str) -> Option<&AgentConfig> {

@@ -65,6 +65,7 @@ can_propose = true
         write_prefixes: vec!["*".into()],
         can_propose: true,
         rate_limit_rpm: 60,
+        can_request_sync: false,
     };
     assert!(!wildcard.can_read("Finance/bank.md"));
     assert!(!wildcard.can_write("Keys/prod.key"));

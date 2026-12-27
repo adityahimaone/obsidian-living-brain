@@ -203,3 +203,10 @@ Once verified:
 - Enroll your Passkey (Touch ID / Face ID) in `https://brain.yourdomain.com`, then remove `owner_dev_token` from `/etc/braind/braind.toml` and restart `braind`.
 - Install `brain-companion` (`manifest.json`, `main.js`, `styles.css`) into `.obsidian/plugins/brain-companion/` on macOS, Windows, iOS, and Android pointed at `http://<TAILNET_IP>:8787`.
 - Configure local coding agents and Hermes using the snippets in `ops/mcp-configs/`.
+
+### Upgrading to per-device tokens
+
+1. Back up the vault, then install the new `braind` and restart it. The old plugin and the old shared `brain-companion` token keep working.
+2. Add one `[[devices]]` block per device to `braind.toml` (see the example), restart, and install the new plugin with that device's token.
+3. On one device that is already in sync, run **Brain: Check vault against the hub** and read the preview before pressing Repair. It finds notes that an earlier catch-up skipped. Do the same on each other device.
+4. Once the other devices match, remove the `brain-companion` `[[agents]]` block and restart.

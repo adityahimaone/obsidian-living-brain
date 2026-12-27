@@ -20,7 +20,7 @@ use brain_core::{
     tree::project_canvases_to_vault,
 };
 
-use crate::auth::{authenticate_bearer, authenticate_raw_token};
+use crate::auth::{authenticate_bearer, authenticate_raw_token, require_device};
 use crate::state::{AppState, WsBroadcastFrame};
 use crate::web::api::{
     TriggerDeviceSyncRequest, build_devices_response, execute_conflict_resolution,
@@ -43,6 +43,9 @@ enum ClientWsFrame {
         platform: Option<String>,
         #[serde(default)]
         since: Option<i64>,
+        /// The client catches up over HTTP, so send only what happens from now on.
+        #[serde(default)]
+        live_only: bool,
     },
     Status {
         #[serde(default)]
@@ -172,7 +175,7 @@ pub async fn get_sync_ws(
         || q.token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
 
     let pre_authed = if has_header_or_query_token {
-        match authenticate_bearer(&state, &headers, q.token.as_deref()) {
+        match require_device(authenticate_bearer(&state, &headers, q.token.as_deref())) {
             Ok(_) => true,
             Err(err_resp) => return err_resp.into_response(),
         }
@@ -210,40 +213,61 @@ async fn send_frame(
     sender.send(Message::Text(txt.into())).await.map_err(|_| ())
 }
 
+const CATCHUP_PAGE: usize = 2000;
+
 async fn send_catchup_deltas(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     state: &AppState,
     since: i64,
 ) -> Result<i64, ()> {
-    let changes = state
-        .db
-        .get_sync_changes_since(since, 2000)
-        .unwrap_or_default();
     let mut highest = since;
-    for ch in changes {
-        if ZoneGatekeeper::is_vault_only_path(&ch.rel_path) {
-            continue;
+    loop {
+        let changes = state
+            .db
+            .get_sync_changes_since(highest, CATCHUP_PAGE)
+            .unwrap_or_default();
+        let full = changes.len() == CATCHUP_PAGE;
+        for ch in changes {
+            highest = highest.max(ch.seq);
+            if ZoneGatekeeper::is_vault_only_path(&ch.rel_path) {
+                continue;
+            }
+            let (content, content_sha256) =
+                current_content(state, &ch.op, &ch.rel_path, ch.content_sha256);
+            let frame = ServerWsFrame::Delta {
+                seq: ch.seq,
+                op: ch.op,
+                rel_path: ch.rel_path,
+                old_path: ch.old_path,
+                content_sha256,
+                content,
+                actor: ch.actor,
+            };
+            send_frame(sender, &frame).await?;
         }
-        let content = if ch.op == "upsert" || ch.op == "rename" {
-            state.store.read_raw_file(&ch.rel_path).ok()
-        } else {
-            None
-        };
-        let frame = ServerWsFrame::Delta {
-            seq: ch.seq,
-            op: ch.op,
-            rel_path: ch.rel_path,
-            old_path: ch.old_path,
-            content_sha256: ch.content_sha256,
-            content,
-            actor: ch.actor,
-        };
-        send_frame(sender, &frame).await?;
-        if ch.seq > highest {
-            highest = ch.seq;
+        if !full {
+            return Ok(highest);
         }
     }
-    Ok(highest)
+}
+
+/// A log entry is sent with the file as it is now, so the hash must be of that text.
+fn current_content(
+    state: &AppState,
+    op: &str,
+    rel_path: &str,
+    logged_sha: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let content = if op == "upsert" || op == "rename" {
+        state.store.read_raw_file(rel_path).ok()
+    } else {
+        None
+    };
+    let sha = content
+        .as_ref()
+        .map(|c| sha256_hex(c.as_bytes()))
+        .or(logged_sha);
+    (content, sha)
 }
 
 async fn send_initial_status_alert(
@@ -311,8 +335,9 @@ async fn handle_ws_connection(
                 device_id: auth_dev_id,
                 platform: auth_platform,
                 since: auth_since,
+                live_only,
             }) => {
-                if authenticate_raw_token(&state, &token).is_err() {
+                if require_device(authenticate_raw_token(&state, &token)).is_err() {
                     let _ = send_frame(
                         &mut ws_tx_sink,
                         &ServerWsFrame::Error {
@@ -336,9 +361,13 @@ async fn handle_ws_connection(
                     platform = p;
                 }
                 let start_since = auth_since.unwrap_or(initial_since);
-                match send_catchup_deltas(&mut ws_tx_sink, &state, start_since).await {
-                    Ok(h) => last_sent_seq = h,
-                    Err(_) => return,
+                if live_only {
+                    last_sent_seq = state.db.latest_sync_seq().unwrap_or(0);
+                } else {
+                    match send_catchup_deltas(&mut ws_tx_sink, &state, start_since).await {
+                        Ok(h) => last_sent_seq = h,
+                        Err(_) => return,
+                    }
                 }
                 if send_initial_status_alert(&mut ws_tx_sink, &state)
                     .await
@@ -791,7 +820,7 @@ pub async fn get_sync_changes(
     headers: HeaderMap,
     Query(q): Query<ChangesQuery>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     let since = q.since.unwrap_or(0);
@@ -800,21 +829,21 @@ pub async fn get_sync_changes(
 
     match state.db.get_sync_changes_since(since, limit) {
         Ok(entries) => {
+            // `next_since` also covers entries that are filtered out below.
+            let has_more = entries.len() == limit;
+            let next_since = entries.last().map(|e| e.seq).unwrap_or_else(|| since.max(latest_seq));
             let changes: Vec<serde_json::Value> = entries
                 .into_iter()
                 .filter(|e| !ZoneGatekeeper::is_vault_only_path(&e.rel_path))
                 .map(|e| {
-                    let content = if e.op == "upsert" || e.op == "rename" {
-                        state.store.read_raw_file(&e.rel_path).ok()
-                    } else {
-                        None
-                    };
+                    let (content, content_sha256) =
+                        current_content(&state, &e.op, &e.rel_path, e.content_sha256);
                     serde_json::json!({
                         "seq": e.seq,
                         "op": e.op,
                         "rel_path": e.rel_path,
                         "old_path": e.old_path,
-                        "content_sha256": e.content_sha256,
+                        "content_sha256": content_sha256,
                         "content": content,
                         "actor": e.actor,
                         "created_at": e.created_at,
@@ -823,6 +852,8 @@ pub async fn get_sync_changes(
                 .collect();
             Json(serde_json::json!({
                 "latest_seq": latest_seq,
+                "next_since": next_since,
+                "has_more": has_more,
                 "changes": changes,
             }))
             .into_response()
@@ -835,6 +866,55 @@ pub async fn get_sync_changes(
     }
 }
 
+/// Every file a device should hold, with its hash, to find what earlier syncs missed.
+pub async fn get_sync_manifest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
+        return err.into_response();
+    }
+    let seq = state.db.latest_sync_seq().unwrap_or(0);
+    let root = state.config.vault_dir.clone();
+    let files = tokio::task::spawn_blocking(move || manifest_files(&root))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "seq": seq, "files": files })).into_response()
+}
+
+fn manifest_files(root: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // `file_type` does not follow links, so nothing outside the vault is listed.
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || rel == "_system/_trash" || ZoneGatekeeper::is_vault_only_path(&rel) {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file()
+                && ["md", "canvas", "yaml", "yml", "json"]
+                    .iter()
+                    .any(|ext| name.to_ascii_lowercase().ends_with(&format!(".{ext}")))
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                out.push(serde_json::json!({ "rel_path": rel, "sha256": sha256_hex(content.as_bytes()) }));
+            }
+        }
+    }
+    out.sort_by(|a, b| a["rel_path"].as_str().cmp(&b["rel_path"].as_str()));
+    out
+}
+
 #[derive(Deserialize)]
 pub struct SyncFileQuery {
     pub path: String,
@@ -845,7 +925,7 @@ pub async fn get_sync_file(
     headers: HeaderMap,
     Query(q): Query<SyncFileQuery>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     if ZoneGatekeeper::is_vault_only_path(&q.path) {
@@ -908,7 +988,7 @@ pub async fn plugin_post_jev_classify(
     Path(id): Path<String>,
     body: Option<Json<PluginClassifyBody>>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     let fallback_rel = body.and_then(|Json(b)| b.rel_path);
@@ -919,7 +999,7 @@ pub async fn plugin_get_triage(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     match state.db.list_triage_items(Some("PENDING")) {
@@ -950,7 +1030,7 @@ pub async fn plugin_post_triage_decide(
     Path(id): Path<i64>,
     Json(body): Json<PluginTriageDecideBody>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     execute_triage_decision(
@@ -966,7 +1046,7 @@ pub async fn plugin_get_proposals(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     match state.db.list_staged_proposals(Some("OPEN")) {
@@ -996,7 +1076,7 @@ pub async fn plugin_post_proposal_decide(
     Path(id): Path<String>,
     Json(body): Json<PluginProposalDecideBody>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     let decision = body
@@ -1011,7 +1091,7 @@ pub async fn plugin_get_conflicts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     match state.db.list_conflict_forks(true) {
@@ -1040,7 +1120,7 @@ pub async fn plugin_post_conflict_resolve(
     Path(id): Path<i64>,
     Json(body): Json<PluginConflictResolveBody>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     execute_conflict_resolution(&state, id, &body.resolution, body.merged_content.as_deref())
@@ -1050,7 +1130,7 @@ pub async fn plugin_get_devices(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     build_devices_response(&state)
@@ -1061,7 +1141,7 @@ pub async fn plugin_post_devices_sync(
     headers: HeaderMap,
     body: Option<Json<TriggerDeviceSyncRequest>>,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     let target_device_id = body.and_then(|Json(b)| b.device_id);
@@ -1072,7 +1152,7 @@ pub async fn plugin_post_tree_rebuild(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = authenticate_bearer(&state, &headers, None) {
+    if let Err(err) = require_device(authenticate_bearer(&state, &headers, None)) {
         return err.into_response();
     }
     let taxonomy = state.taxonomy_snapshot();

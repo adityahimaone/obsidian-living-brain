@@ -44,6 +44,8 @@ pub struct SessionContext {
 pub enum TailnetPrincipal {
     OwnerCompanion { id: String },
     Agent(AgentConfig),
+    /// An Obsidian device: sync and plugin routes only, never MCP.
+    Device { id: String },
 }
 
 impl TailnetPrincipal {
@@ -51,6 +53,7 @@ impl TailnetPrincipal {
         match self {
             TailnetPrincipal::OwnerCompanion { id } => id,
             TailnetPrincipal::Agent(a) => &a.id,
+            TailnetPrincipal::Device { id } => id,
         }
     }
 
@@ -58,6 +61,7 @@ impl TailnetPrincipal {
         match self {
             TailnetPrincipal::OwnerCompanion { .. } => true,
             TailnetPrincipal::Agent(a) => a.id == "brain-companion",
+            TailnetPrincipal::Device { .. } => true,
         }
     }
 
@@ -71,6 +75,17 @@ impl TailnetPrincipal {
                 write_prefixes: vec!["*".to_string()],
                 can_propose: true,
                 rate_limit_rpm: 0,
+                can_request_sync: true,
+            },
+            // Never reaches MCP (see `post_mcp`); deny everything if it ever does.
+            TailnetPrincipal::Device { id } => AgentConfig {
+                id: id.clone(),
+                token: String::new(),
+                read_prefixes: vec!["\0".to_string()],
+                write_prefixes: Vec::new(),
+                can_propose: false,
+                rate_limit_rpm: 0,
+                can_request_sync: false,
             },
         }
     }
@@ -217,10 +232,37 @@ pub fn authenticate_raw_token(
         return Ok(TailnetPrincipal::Agent(agent.clone()));
     }
 
+    if let Some(device) = state.config.find_device_by_token(token) {
+        let id = format!("device:{}", device.id);
+        if !state.check_agent_rate_limit(&id, 600) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error": "device rate limit exceeded"})),
+            ));
+        }
+        return Ok(TailnetPrincipal::Device { id });
+    }
+
     Err((
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({"error": "invalid bearer token"})),
     ))
+}
+
+/// `/sync/*` and `/api/plugin/*` move whole files and decide proposals, so agent tokens,
+/// which are limited to folders, are refused there.
+pub fn require_device(
+    principal: Result<TailnetPrincipal, (StatusCode, Json<serde_json::Value>)>,
+) -> Result<TailnetPrincipal, (StatusCode, Json<serde_json::Value>)> {
+    let principal = principal?;
+    if principal.is_companion_owner() {
+        Ok(principal)
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "agent tokens cannot use sync or plugin routes"})),
+        ))
+    }
 }
 
 /// Constant zero-leak `404 Not Found` response identical for nonexistent resources & unauthenticated studio routes.

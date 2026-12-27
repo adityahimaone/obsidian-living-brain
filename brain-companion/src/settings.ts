@@ -35,7 +35,7 @@ export class BrainCompanionSettingTab extends PluginSettingTab {
     let tokenVisible = false;
     new Setting(containerEl)
       .setName("Bearer Token")
-      .setDesc("Companion authentication token configured in braind.toml.")
+      .setDesc("This device's token from [[devices]] in braind.toml.")
       .addText((text) => {
         text.inputEl.type = "password";
         text

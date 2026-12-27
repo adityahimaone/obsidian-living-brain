@@ -13,6 +13,7 @@ import {
   DEFAULT_EXCLUDED_PREFIXES,
   DevicePlatform,
   SyncChangeRecord,
+  SyncChangesResponse,
   SyncStatusSnapshot,
 } from "../types";
 import {
@@ -48,6 +49,13 @@ class MemoryVault implements SyncVaultAdapter {
 
   async delete(relPath: string): Promise<void> {
     this.deleteCalls += 1;
+    this.files.delete(relPath);
+  }
+
+  readonly trashed: string[] = [];
+
+  async trash(relPath: string): Promise<void> {
+    this.trashed.push(relPath);
     this.files.delete(relPath);
   }
 
@@ -117,6 +125,8 @@ function makeHarness(opts: {
   initialState?: SyncStatePersistence;
   settings?: Partial<BrainCompanionSettings>;
   changesResponse?: { latest_seq: number; changes: SyncChangeRecord[] };
+  pages?: (since: number) => SyncChangesResponse;
+  manifest?: { seq: number; files: { rel_path: string; sha256: string }[] };
   remoteFiles?: Record<string, string>;
   health?: Record<string, unknown>;
   platform?: DevicePlatform;
@@ -147,12 +157,20 @@ function makeHarness(opts: {
         return { status: 200, text: JSON.stringify(body), json: body };
       }
       if (url.pathname === "/sync/changes") {
-        const body = opts.changesResponse ?? { latest_seq: 0, changes: [] };
+        const body =
+          opts.pages?.(Number(url.searchParams.get("since") ?? 0)) ??
+          opts.changesResponse ?? { latest_seq: 0, changes: [] };
         return { status: 200, text: JSON.stringify(body), json: body };
+      }
+      if (url.pathname === "/sync/manifest" && opts.manifest) {
+        return { status: 200, text: JSON.stringify(opts.manifest), json: opts.manifest };
       }
       if (url.pathname === "/sync/file") {
         const filePath = url.searchParams.get("path") ?? "";
-        const content = opts.remoteFiles?.[filePath] ?? "";
+        const content = opts.remoteFiles?.[filePath];
+        if (content === undefined) {
+          return { status: 404, text: "not found", json: null };
+        }
         const sha = await sha256Hex(content);
         const body = {
           rel_path: filePath,
@@ -217,15 +235,14 @@ describe("Web Crypto SHA-256 & utility helpers", () => {
     );
   });
 
-  it("builds mobile-safe wss:// URL with device, since, and token query params", () => {
+  it("builds mobile-safe wss:// URL with device, since, and no token in the address", () => {
     const url = buildWsUrl(
       "https://brain-vps.tailnet.ts.net:8787/",
       "iphone-16",
-      142,
-      "tok_abc"
+      142
     );
     expect(url).toBe(
-      "wss://brain-vps.tailnet.ts.net:8787/sync/ws?device=iphone-16&since=142&token=tok_abc"
+      "wss://brain-vps.tailnet.ts.net:8787/sync/ws?device=iphone-16&since=142"
     );
   });
 
@@ -1127,3 +1144,117 @@ describe("ADR-0014 Device Identity, Platform Detection, Live Progress Telemetry 
   });
 });
 
+
+const upsert = (seq: number, rel_path: string, extra: Partial<SyncChangeRecord> = {}): SyncChangeRecord => ({
+  seq,
+  op: "upsert",
+  rel_path,
+  content: `note ${seq}`,
+  actor: "hub",
+  ...extra,
+});
+
+describe("Catch-up never loses a note", () => {
+  const all = Array.from({ length: 2500 }, (_, i) => upsert(i + 1, `Notes/n${i + 1}.md`));
+
+  it.each([
+    ["a paged hub", true],
+    ["an older hub that only caps the page", false],
+  ])("reads every page from %s", async (_name, paged) => {
+    const h = makeHarness({
+      pages: (since) => {
+        const changes = all.filter((c) => c.seq > since).slice(0, 1000);
+        const last = changes.at(-1)?.seq ?? since;
+        const more = paged ? { has_more: last < 2500, next_since: last } : {};
+        return { latest_seq: 2500, changes, ...more };
+      },
+    });
+    await h.engine.catchUp();
+    expect(h.vault.files.size).toBe(2500);
+    expect(h.persistedSnapshots.at(-1)?.lastSyncSeq).toBe(2500);
+  });
+
+  it("skips a file that is gone and keeps going", async () => {
+    const h = makeHarness({
+      changesResponse: {
+        latest_seq: 3,
+        changes: [upsert(1, "a.md"), upsert(2, "gone.md", { content: null }), upsert(3, "b.md")],
+      },
+    });
+    await h.engine.catchUp();
+    expect([...h.vault.files.keys()].sort()).toEqual(["a.md", "b.md"]);
+    expect(h.persistedSnapshots.at(-1)?.lastSyncSeq).toBe(3);
+  });
+
+  it.each([
+    ["changed", { op: "upsert" as const, content: "from the hub" }, "from the hub"],
+    ["deleted", { op: "delete" as const, content: null }, undefined],
+  ])("keeps a copy of an offline edit when the hub %s the note", async (_name, change, expected) => {
+    const h = makeHarness({
+      initialState: { lastSyncSeq: 1, knownHashes: { "a.md": await sha256Hex("old") } },
+      changesResponse: { latest_seq: 2, changes: [upsert(2, "a.md", change)] },
+    });
+    h.vault.files.set("a.md", "written offline");
+    await h.engine.catchUp();
+    expect(h.vault.files.get("a.md")).toBe(expected);
+    const copies = [...h.vault.files.keys()].filter((p) => p.startsWith("_system/_conflicts/"));
+    expect(copies).toHaveLength(1);
+    expect(h.vault.files.get(copies[0])).toBe("written offline");
+  });
+
+  it("leaves an unsent edit alone when the hub has nothing newer", async () => {
+    const h = makeHarness({
+      initialState: { lastSyncSeq: 1, knownHashes: { "a.md": await sha256Hex("old") } },
+      changesResponse: { latest_seq: 2, changes: [upsert(2, "a.md", { content: "old" })] },
+    });
+    h.vault.files.set("a.md", "written offline");
+    await h.engine.catchUp();
+    expect([...h.vault.files]).toEqual([["a.md", "written offline"]]);
+  });
+
+  it("does not send the token in the address and asks the socket for new changes only", async () => {
+    const h = makeHarness();
+    await h.engine.start();
+    h.sockets[0].open();
+    expect(h.sockets[0].url).not.toContain("test-companion-token");
+    expect(h.sockets[0].sentFrames()[0]).toMatchObject({ type: "auth", live_only: true });
+    h.engine.stop();
+  });
+});
+
+describe("Check against the hub", () => {
+  it("previews without writing, then repairs without deleting anything for good", async () => {
+    const h = makeHarness({
+      initialState: {
+        lastSyncSeq: 9,
+        knownHashes: { "gone.md": await sha256Hex("was synced"), "stale.md": await sha256Hex("v1") },
+      },
+      manifest: {
+        seq: 9,
+        files: [
+          { rel_path: "hole.md", sha256: await sha256Hex("skipped once") },
+          { rel_path: "stale.md", sha256: await sha256Hex("v2") },
+        ],
+      },
+      remoteFiles: { "hole.md": "skipped once", "stale.md": "v2" },
+    });
+    h.vault.files.set("gone.md", "was synced");
+    h.vault.files.set("stale.md", "v1");
+    h.vault.files.set("mine.md", "only here");
+
+    const check = await h.engine.checkAgainstHub();
+    expect(check).toMatchObject({
+      missing: ["hole.md"],
+      different: ["stale.md"],
+      newHere: ["mine.md"],
+      goneOnHub: ["gone.md"],
+    });
+    expect(h.vault.files.size).toBe(3);
+
+    await h.engine.repairFromCheck(check);
+    expect(h.vault.files.get("hole.md")).toBe("skipped once");
+    expect(h.vault.files.get("stale.md")).toBe("v2");
+    expect(h.vault.files.get("mine.md")).toBe("only here");
+    expect(h.vault.trashed).toEqual(["gone.md"]);
+  });
+});
