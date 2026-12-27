@@ -172,6 +172,10 @@ function stateBadgeMeta(state: DeviceSyncState): {
       return { label: 'Syncing', pillClass: 'pill-accent', tone: 'accent' };
     case 'behind':
       return { label: 'Behind', pillClass: 'pill-warn', tone: 'warn' };
+    case 'never':
+      return { label: 'Never synced', pillClass: 'pill-private', tone: 'muted' };
+    case 'idle':
+      return { label: 'Obsidian closed', pillClass: 'pill-private', tone: 'muted' };
     case 'conflict':
       return { label: 'Conflict', pillClass: 'pill-danger', tone: 'danger' };
     case 'offline':

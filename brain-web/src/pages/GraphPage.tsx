@@ -21,6 +21,9 @@ interface SimNode extends GraphNode {
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 3.5;
 
+const isSkill = (n: GraphNode) =>
+  n.note_type === 'skill' || (n.tree_path ?? '').startsWith('skills');
+
 export default function GraphPage() {
   const { auth, theme, dataVersion } = useBrain();
   const { navigate } = useRouter();
@@ -31,6 +34,8 @@ export default function GraphPage() {
   const [rawEdges, setRawEdges] = useState<GraphEdge[]>([]);
   const [loading, setLoading] = useState(true);
   const [authorFilter, setAuthorFilter] = useState<'all' | 'human' | 'agent'>('all');
+  const [showSkills, setShowSkills] = useState(false);
+  const [showUnlinked, setShowUnlinked] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null);
   const [zoomPct, setZoomPct] = useState(100);
@@ -99,15 +104,18 @@ export default function GraphPage() {
   }, [auth.is_owner, dataVersion]);
 
   const filtered = useMemo(() => {
-    const nodes = rawNodes.filter((n) => {
+    const wanted = rawNodes.filter((n) => {
+      if (!showSkills && isSkill(n)) return false;
       if (authorFilter === 'human') return n.author_type !== 'agent';
       if (authorFilter === 'agent') return n.author_type === 'agent';
       return true;
     });
-    const ids = new Set(nodes.map((n) => n.id));
+    const ids = new Set(wanted.map((n) => n.id));
     const edges = rawEdges.filter((e) => ids.has(e.source) && ids.has(e.target));
-    return { nodes, edges };
-  }, [rawNodes, rawEdges, authorFilter]);
+    const linked = new Set(edges.flatMap((e) => [e.source, e.target]));
+    const nodes = showUnlinked ? wanted : wanted.filter((n) => linked.has(n.id));
+    return { nodes, edges, unlinked: wanted.length - linked.size };
+  }, [rawNodes, rawEdges, authorFilter, showSkills, showUnlinked]);
 
   const domainLegend = useMemo(() => {
     const map = new Map<string, { domain: string; color: string; count: number }>();
@@ -302,7 +310,10 @@ export default function GraphPage() {
           ctx.stroke();
         }
 
-        if (scale > 0.72 || n.id === hoveredId || (q && matchesSearch)) {
+        // Every label at once only fits a small or zoomed-in graph; otherwise name the hubs.
+        const roomy = simNodes.length <= 60 ? scale > 0.72 : scale > 1.6;
+        const hub = (degreeMap.get(n.id) ?? 0) >= 5 && scale > 0.72;
+        if (roomy || hub || (neighborSet?.has(n.id) ?? false) || (q && matchesSearch)) {
           ctx.font = `${n.id === hoveredId ? 600 : 500} ${11 / Math.sqrt(scale)}px -apple-system, sans-serif`;
           ctx.fillStyle = labelInk;
           ctx.textAlign = 'center';
@@ -369,6 +380,22 @@ export default function GraphPage() {
                 {f[0].toUpperCase() + f.slice(1)}
               </UiButton>
             ))}
+            <UiButton
+              size="sm"
+              variant={showSkills ? 'primary' : 'default'}
+              aria-pressed={showSkills}
+              onClick={() => setShowSkills((v) => !v)}
+            >
+              Skills
+            </UiButton>
+            <UiButton
+              size="sm"
+              variant={showUnlinked ? 'primary' : 'default'}
+              aria-pressed={showUnlinked}
+              onClick={() => setShowUnlinked((v) => !v)}
+            >
+              Unlinked {filtered.unlinked}
+            </UiButton>
           </div>
         </div>
 

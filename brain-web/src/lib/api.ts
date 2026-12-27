@@ -446,6 +446,8 @@ export function normalizeDeviceSyncStatus(raw: Record<string, unknown>): DeviceS
     stateRaw === 'syncing' ||
     stateRaw === 'behind' ||
     stateRaw === 'conflict' ||
+    stateRaw === 'never' ||
+    stateRaw === 'idle' ||
     stateRaw === 'offline'
       ? stateRaw
       : 'offline';

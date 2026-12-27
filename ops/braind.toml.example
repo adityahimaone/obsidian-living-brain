@@ -229,6 +229,22 @@ write_prefixes = [
 can_propose = false
 rate_limit_rpm = 60
 
+# ------------------------------------------------------------------------------
+# 7. Devices running the Obsidian plugin
+# ------------------------------------------------------------------------------
+# One token each (`openssl rand -hex 32`), pasted into that device's plugin
+# settings. Only these and the owner may use /sync/* and /api/plugin/*; agent
+# tokens get 403 there. To revoke a device, remove its block and restart braind.
+#
+# [[devices]]
+# id = "mac"
+# token = "REPLACE_WITH_UNIQUE_TOKEN_MAC"
+#
+# An agent that may ask devices to sync (the `request_sync` MCP tool) also needs:
+#   can_request_sync = true
+
+# The older shared plugin token. It keeps working until this block is removed,
+# so remove it once every device has its own token above.
 [[agents]]
 id = "brain-companion"
 token = "REPLACE_WITH_UNIQUE_TOKEN_BRAIN_COMPANION"

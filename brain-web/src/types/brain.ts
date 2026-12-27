@@ -31,7 +31,7 @@ export interface PasskeyRecord {
 }
 
 export type DevicePlatform = 'macos' | 'windows' | 'android' | 'ios' | 'linux';
-export type DeviceSyncState = 'synced' | 'syncing' | 'behind' | 'offline' | 'conflict';
+export type DeviceSyncState = 'synced' | 'syncing' | 'behind' | 'offline' | 'conflict' | 'never' | 'idle';
 
 export interface DeviceSyncStatus {
   device_id: string;
