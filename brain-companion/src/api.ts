@@ -11,6 +11,7 @@ import {
   StagedProposal,
   SyncChangesResponse,
   SyncFileResponse,
+  SyncManifestResponse,
   TreeRebuildResponse,
   TriageDecisionAction,
   TriageItem,
@@ -170,6 +171,10 @@ export class BrainApiClient {
       "GET",
       `/sync/changes?since=${encodeURIComponent(String(seq))}`
     );
+  }
+
+  async getManifest(): Promise<SyncManifestResponse> {
+    return this.requestJson<SyncManifestResponse>("GET", "/sync/manifest");
   }
 
   async getFile(relPath: string): Promise<SyncFileResponse> {

@@ -8,6 +8,7 @@ import {
   requestUrl,
 } from "obsidian";
 import { BrainApiClient, defaultHttpTransport } from "./api";
+import { HubCheckModal } from "./modals/hub-check-modal";
 import { ConflictsModal } from "./modals/conflicts-modal";
 import { DevicesStatusModal } from "./modals/devices-modal";
 import { ProposalsModal } from "./modals/proposals-modal";
@@ -87,6 +88,14 @@ class ObsidianVaultAdapter implements SyncVaultAdapter {
     const existing = this.vault.getAbstractFileByPath(norm);
     if (existing instanceof TFile) {
       await this.vault.delete(existing);
+    }
+  }
+
+  async trash(relPath: string): Promise<void> {
+    const existing = this.vault.getAbstractFileByPath(normalizeVaultPath(relPath));
+    if (existing instanceof TFile) {
+      // Into the vault's own .trash, so it can be taken back.
+      await this.vault.trash(existing, false);
     }
   }
 
@@ -442,6 +451,14 @@ export default class BrainCompanionPlugin extends Plugin {
       name: "Brain: Force Full Sync Now",
       callback: () => {
         void this.runForceFullSync();
+      },
+    });
+
+    this.addCommand({
+      id: "brain-check-against-hub",
+      name: "Brain: Check vault against the hub",
+      callback: () => {
+        new HubCheckModal(this.app, this.syncEngine).open();
       },
     });
 

@@ -1,9 +1,10 @@
-import { BrainApiClient } from "./api";
+import { BrainApiClient, BrainApiError } from "./api";
 import {
   BrainCompanionSettings,
   ClientWsFrame,
   DevicePlatform,
   DeviceSyncState,
+  HubCheck,
   ServerWsFrame,
   SyncChangeRecord,
   SyncConnectionState,
@@ -12,6 +13,7 @@ import {
 import {
   PlatformLike,
   buildWsUrl,
+  conflictCopyPath,
   detectPlatform,
   generateDeviceId,
   isExcludedPath,
@@ -32,6 +34,7 @@ export interface SyncVaultAdapter {
   read(relPath: string): Promise<string | null>;
   write(relPath: string, content: string): Promise<void>;
   delete(relPath: string): Promise<void>;
+  trash(relPath: string): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
   listFiles(): Promise<string[]>;
 }
@@ -120,6 +123,11 @@ export class SyncEngine {
   private statusHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private fallbackIntervalTimer: ReturnType<typeof setInterval> | null = null;
   private catchUpInFlight: Promise<void> | null = null;
+  private catchUpAgain = false;
+  private catchUpFailed = false;
+  private applying: Promise<unknown> = Promise.resolve();
+  /** The last content sent per path, to recognise it when the hub sends it back. */
+  private readonly lastPushed = new Map<string, string>();
   private syncNowInFlight: Promise<{ pushed: number; pulled: number }> | null = null;
 
   /** Tracks recently applied remote writes/deletes to prevent local FS echo loops. */
@@ -387,72 +395,12 @@ export class SyncEngine {
 
       this.setState("syncing");
       try {
-        const res = await this.api.getChanges(this.lastSyncSeq);
-        const changes = [...(res.changes ?? [])].sort((a, b) => a.seq - b.seq);
-        const pendingChanges = changes.filter((c) => c.seq > this.lastSyncSeq);
+        do {
+          this.catchUpAgain = false;
+          await this.pullPages();
+        } while (this.catchUpAgain);
 
-        const baselineFiles = Object.keys(this.knownHashes).length;
-        const batchTotal = pendingChanges.length;
-
-        if (batchTotal > 0) {
-          const newPathSet = new Set<string>();
-          for (const change of pendingChanges) {
-            const norm = normalizeVaultPath(change.rel_path);
-            if (
-              change.op !== "delete" &&
-              !isExcludedPath(norm, settings.excludedPrefixes) &&
-              !(norm in this.knownHashes)
-            ) {
-              newPathSet.add(norm);
-            }
-          }
-
-          const estimatedTotal = Math.max(
-            batchTotal,
-            baselineFiles + newPathSet.size
-          );
-          const syncedStart = Math.max(0, estimatedTotal - batchTotal);
-          this.totalFilesEstimate = estimatedTotal;
-
-          // Emit 0% (or starting baseline) progress frame at start of batch catch-up
-          this.emitWsStatus({
-            state: "syncing",
-            syncedFiles: syncedStart,
-            totalFiles: estimatedTotal,
-            pendingOps: batchTotal + this.offlineQueue.size,
-          });
-
-          let processed = 0;
-          let lastReportAt = Date.now();
-
-          for (const change of pendingChanges) {
-            await this.applyRemoteChange(change);
-            if (change.seq > this.lastSyncSeq) {
-              this.lastSyncSeq = change.seq;
-            }
-            processed += 1;
-
-            const now = Date.now();
-            if (
-              processed < batchTotal &&
-              (processed % this.progressReportEveryFiles === 0 ||
-                now - lastReportAt >= this.progressReportIntervalMs)
-            ) {
-              lastReportAt = now;
-              this.emitWsStatus({
-                state: "syncing",
-                syncedFiles: Math.min(estimatedTotal, syncedStart + processed),
-                totalFiles: estimatedTotal,
-                pendingOps: batchTotal - processed + this.offlineQueue.size,
-              });
-            }
-          }
-        }
-
-        if (typeof res.latest_seq === "number" && res.latest_seq > this.lastSyncSeq) {
-          this.lastSyncSeq = res.latest_seq;
-        }
-
+        this.catchUpFailed = false;
         await this.savePersistedState();
         await this.refreshServerCounts();
         this.lastError = null;
@@ -467,7 +415,9 @@ export class SyncEngine {
           pendingOps: this.offlineQueue.size,
         });
       } catch (err) {
+        this.catchUpFailed = true;
         this.lastError = err instanceof Error ? err.message : String(err);
+        await this.savePersistedState();
         if (!this.isSocketOpen()) {
           this.setState("offline");
         }
@@ -480,6 +430,155 @@ export class SyncEngine {
     } finally {
       this.catchUpInFlight = null;
     }
+  }
+
+  private async pullPages(): Promise<void> {
+    let since = this.lastSyncSeq;
+    for (;;) {
+      const res = await this.api.getChanges(since);
+      const changes = [...(res.changes ?? [])]
+        .sort((a, b) => a.seq - b.seq)
+        .filter((c) => c.seq > since);
+      const excluded = this.getSettings().excludedPrefixes;
+      const batchTotal = changes.length;
+
+      if (batchTotal > 0) {
+        const baselineFiles = Object.keys(this.knownHashes).length;
+        const fresh = new Set(
+          changes
+            .filter((c) => c.op !== "delete")
+            .map((c) => normalizeVaultPath(c.rel_path))
+            .filter((p) => !isExcludedPath(p, excluded) && !(p in this.knownHashes))
+        );
+        const estimatedTotal = Math.max(batchTotal, baselineFiles + fresh.size);
+        const syncedStart = Math.max(0, estimatedTotal - batchTotal);
+        this.totalFilesEstimate = estimatedTotal;
+        this.emitWsStatus({
+          state: "syncing",
+          syncedFiles: syncedStart,
+          totalFiles: estimatedTotal,
+          pendingOps: batchTotal + this.offlineQueue.size,
+        });
+
+        let processed = 0;
+        let lastReportAt = Date.now();
+        for (const change of changes) {
+          try {
+            await this.serial(() => this.applyRemoteChange(change));
+          } catch (err) {
+            // A note that no longer exists is settled by a later entry. Anything else stops here.
+            if (!(err instanceof BrainApiError && err.status === 404)) throw err;
+          }
+          this.lastSyncSeq = Math.max(this.lastSyncSeq, change.seq);
+          processed += 1;
+
+          const now = Date.now();
+          if (
+            processed < batchTotal &&
+            (processed % this.progressReportEveryFiles === 0 ||
+              now - lastReportAt >= this.progressReportIntervalMs)
+          ) {
+            lastReportAt = now;
+            this.emitWsStatus({
+              state: "syncing",
+              syncedFiles: Math.min(estimatedTotal, syncedStart + processed),
+              totalFiles: estimatedTotal,
+              pendingOps: batchTotal - processed + this.offlineQueue.size,
+            });
+          }
+        }
+      }
+
+      const last = changes.length ? changes[changes.length - 1].seq : since;
+      // Hubs without `has_more` cap a page at 1,000.
+      const more = res.has_more ?? (changes.length >= 1000 && last < res.latest_seq);
+      const next = res.next_since ?? (more ? last : Math.max(last, res.latest_seq ?? last));
+      this.lastSyncSeq = Math.max(this.lastSyncSeq, next);
+      if (!more || next <= since) return;
+      since = next;
+      await this.savePersistedState();
+    }
+  }
+
+  private serial<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.applying.then(run);
+    this.applying = result.catch(() => undefined);
+    return result;
+  }
+
+  /* ======================== Check against the hub ======================== */
+
+  /** Compares every file with the hub and says what a repair would do. Changes nothing. */
+  async checkAgainstHub(): Promise<HubCheck> {
+    const excluded = this.getSettings().excludedPrefixes;
+    const manifest = await this.api.getManifest();
+    if (!manifest.files?.length) {
+      throw new Error("The hub listed no files, so nothing was compared.");
+    }
+    const hashes: Record<string, string> = {};
+    for (const f of manifest.files) {
+      const path = normalizeVaultPath(f.rel_path);
+      if (!isExcludedPath(path, excluded)) hashes[path] = f.sha256;
+    }
+    const check: HubCheck = { missing: [], different: [], newHere: [], goneOnHub: [], hashes };
+    const here = new Set<string>();
+    for (const raw of await this.vault.listFiles()) {
+      const path = normalizeVaultPath(raw);
+      if (isExcludedPath(path, excluded)) continue;
+      const content = await this.vault.read(path);
+      if (content === null) continue;
+      here.add(path);
+      const sha = await sha256Hex(content);
+      if (!(path in hashes)) {
+        (this.knownHashes[path] === sha ? check.goneOnHub : check.newHere).push(path);
+      } else if (hashes[path] !== sha) {
+        check.different.push(path);
+      }
+    }
+    check.missing = Object.keys(hashes).filter((p) => !here.has(p));
+    return check;
+  }
+
+  async repairFromCheck(check: HubCheck): Promise<void> {
+    for (const path of [...check.missing, ...check.different]) {
+      // The hub still has what was last synced, so the difference is a local edit.
+      if (this.knownHashes[path] === check.hashes[path] && (await this.vault.exists(path))) {
+        await this.pushLocalUpsert(path);
+        continue;
+      }
+      try {
+        await this.serial(() =>
+          this.applyRemoteChange({ seq: this.lastSyncSeq, op: "upsert", rel_path: path, content: null, content_sha256: check.hashes[path], actor: "hub" })
+        );
+      } catch (err) {
+        if (!(err instanceof BrainApiError && err.status === 404)) throw err;
+      }
+    }
+    for (const path of check.newHere) {
+      delete this.knownHashes[path];
+      await this.pushLocalUpsert(path);
+    }
+    for (const path of check.goneOnHub) {
+      const content = await this.vault.read(path);
+      if (content === null || (await sha256Hex(content)) !== this.knownHashes[path]) continue;
+      delete this.knownHashes[path];
+      this.markRemoteEcho(path, DELETED_SENTINEL);
+      await this.vault.trash(path);
+    }
+    await this.savePersistedState();
+  }
+
+  /** Writes the local text aside before the hub's version replaces or removes it. */
+  private async keepCopy(relPath: string, content: string): Promise<void> {
+    const device = this.getSettings().deviceName || "obsidian-device";
+    const now = new Date();
+    let n = 1;
+    let copy = conflictCopyPath(relPath, device, now, n);
+    while (await this.vault.exists(copy)) copy = conflictCopyPath(relPath, device, now, ++n);
+    await this.vault.write(copy, content);
+    this.notify(`Brain Sync kept your version of "${relPath}" in "${copy}".`, 10000);
+    this.onConflictFork?.(relPath, copy);
+    this.scheduleLocalOp(copy, "upsert");
   }
 
   /* ======================== Local Vault Event Handlers ======================== */
@@ -586,6 +685,7 @@ export class SyncEngine {
     }
 
     const requestId = makeRequestId();
+    this.lastPushed.set(relPath, contentSha);
     this.inflightPushes.set(requestId, { relPath, sha256: contentSha });
     this.sendFrame({
       type: "push",
@@ -692,11 +792,18 @@ export class SyncEngine {
     }
 
     if (change.op === "delete") {
-      const exists = await this.vault.exists(relPath);
-      delete this.knownHashes[relPath];
-      if (!exists) {
+      if (!(await this.vault.exists(relPath))) {
+        delete this.knownHashes[relPath];
         return false;
       }
+      const local = await this.vault.read(relPath);
+      if (local !== null && (await this.isUnsynced(relPath, local))) {
+        // Never synced under this name: a new note of this device, not the deleted one.
+        if (!(relPath in this.knownHashes)) return false;
+        await this.keepCopy(relPath, local);
+      }
+      delete this.knownHashes[relPath];
+      this.lastPushed.delete(relPath);
       this.markRemoteEcho(relPath, DELETED_SENTINEL);
       await this.vault.delete(relPath);
       return true;
@@ -704,68 +811,79 @@ export class SyncEngine {
 
     if (change.op === "rename") {
       const oldPath = change.old_path ? normalizeVaultPath(change.old_path) : "";
-      if (oldPath && !isExcludedPath(oldPath, excluded)) {
-        const oldExists = await this.vault.exists(oldPath);
-        const newExists = await this.vault.exists(relPath);
-        const oldHash = this.knownHashes[oldPath];
-
-        if (oldExists && !newExists) {
-          const existingContent = await this.vault.read(oldPath);
-          const sha =
-            change.content_sha256 ||
-            (existingContent !== null ? await sha256Hex(existingContent) : oldHash ?? "");
+      if (oldPath && !isExcludedPath(oldPath, excluded) && (await this.vault.exists(oldPath))) {
+        if (!(await this.vault.exists(relPath))) {
+          // The local text moves along, and the upsert below decides about its content.
           this.markRemoteEcho(oldPath, DELETED_SENTINEL);
-          if (sha) this.markRemoteEcho(relPath, sha);
+          if (change.content_sha256) this.markRemoteEcho(relPath, change.content_sha256);
           await this.vault.rename(oldPath, relPath);
+          if (oldPath in this.knownHashes) this.knownHashes[relPath] = this.knownHashes[oldPath];
           delete this.knownHashes[oldPath];
-          if (sha) this.knownHashes[relPath] = sha;
-          return true;
-        }
-        if (oldExists && newExists) {
-          this.markRemoteEcho(oldPath, DELETED_SENTINEL);
-          await this.vault.delete(oldPath);
-          delete this.knownHashes[oldPath];
+        } else {
+          await this.applyRemoteChange({ ...change, op: "delete", rel_path: oldPath });
         }
       }
-      // Fall through to upsert content at new relPath if rename source wasn't present locally
     }
 
-    // Upsert (or rename fallback)
+    // Upsert (also the second half of a rename)
     let content = change.content ?? null;
-    let remoteSha = change.content_sha256 ?? null;
-
     if (content === null) {
-      // Check if our local file ALREADY has the target SHA-256 before even fetching!
+      const remoteSha = change.content_sha256 ?? null;
       if (remoteSha) {
         const localContent = await this.vault.read(relPath);
-        if (localContent !== null) {
-          const localSha = await sha256Hex(localContent);
-          if (localSha === remoteSha) {
-            this.knownHashes[relPath] = remoteSha;
-            return false;
-          }
+        if (localContent !== null && (await sha256Hex(localContent)) === remoteSha) {
+          this.knownHashes[relPath] = remoteSha;
+          return false;
         }
       }
-      const fetched = await this.api.getFile(relPath);
-      content = fetched.content;
-      remoteSha = fetched.content_sha256 || remoteSha;
+      content = (await this.api.getFile(relPath)).content;
     }
 
-    const finalSha = remoteSha || (await sha256Hex(content));
+    const finalSha = await sha256Hex(content);
     const localContent = await this.vault.read(relPath);
     if (localContent !== null) {
       const localSha = await sha256Hex(localContent);
-      if (localSha === finalSha) {
-        // Identical content already on disk: record hash and skip write to avoid echo loops
+      // Identical, or nothing this device has not seen: a local edit then waits to be sent.
+      if (
+        localSha === finalSha ||
+        this.knownHashes[relPath] === finalSha ||
+        this.lastPushed.get(relPath) === finalSha
+      ) {
         this.knownHashes[relPath] = finalSha;
         return false;
       }
+      if (await this.isUnsynced(relPath, localContent)) await this.keepCopy(relPath, localContent);
     }
 
     this.markRemoteEcho(relPath, finalSha);
     this.knownHashes[relPath] = finalSha;
+    this.lastPushed.delete(relPath);
     await this.vault.write(relPath, content);
     return true;
+  }
+
+  private async isUnsynced(relPath: string, content: string): Promise<boolean> {
+    const sha = await sha256Hex(content);
+    return this.knownHashes[relPath] !== sha && this.lastPushed.get(relPath) !== sha;
+  }
+
+  /** The hub stored something else than was sent: a new note id, or the other side of a conflict. */
+  private async takeHubVersion(relPath: string, sentSha: string): Promise<void> {
+    const local = await this.vault.read(relPath);
+    if (local === null || (await sha256Hex(local)) !== sentSha) {
+      // Typed on since. Keep the old position so the catch-up makes a copy first.
+      this.knownHashes[relPath] = sentSha;
+      return;
+    }
+    try {
+      const file = await this.api.getFile(relPath);
+      const sha = await sha256Hex(file.content);
+      this.markRemoteEcho(relPath, sha);
+      this.knownHashes[relPath] = sha;
+      await this.vault.write(relPath, file.content);
+    } catch {
+      this.knownHashes[relPath] = sentSha;
+    }
   }
 
   /* ======================== WebSocket Lifecycle ======================== */
@@ -792,8 +910,7 @@ export class SyncEngine {
     const url = buildWsUrl(
       settings.serverUrl,
       settings.deviceName || "obsidian-device",
-      this.lastSyncSeq,
-      settings.bearerToken.trim()
+      this.lastSyncSeq
     );
 
     this.setState("syncing");
@@ -818,6 +935,7 @@ export class SyncEngine {
         token: settings.bearerToken.trim(),
         device: settings.deviceName || "obsidian-device",
         since: this.lastSyncSeq,
+        live_only: true,
         device_id: this.getDeviceId(),
         platform: this.platform,
       });
@@ -868,15 +986,29 @@ export class SyncEngine {
 
     switch (frame.type) {
       case "delta": {
-        await this.applyRemoteChange({
-          seq: frame.seq,
-          op: frame.op,
-          rel_path: frame.rel_path,
-          old_path: frame.old_path,
-          content_sha256: frame.content_sha256,
-          content: frame.content,
-          actor: frame.actor,
-        });
+        // While behind, only the paged catch-up may move the position.
+        if (this.catchUpInFlight || this.catchUpFailed) {
+          this.catchUpAgain = true;
+          void this.catchUp();
+          break;
+        }
+        try {
+          await this.serial(() =>
+            this.applyRemoteChange({
+              seq: frame.seq,
+              op: frame.op,
+              rel_path: frame.rel_path,
+              old_path: frame.old_path,
+              content_sha256: frame.content_sha256,
+              content: frame.content,
+              actor: frame.actor,
+            })
+          );
+        } catch {
+          this.catchUpFailed = true;
+          void this.catchUp();
+          break;
+        }
         if (frame.seq > this.lastSyncSeq) {
           this.lastSyncSeq = frame.seq;
         }
@@ -910,6 +1042,11 @@ export class SyncEngine {
 
         if (typeof frame.seq === "number" && frame.seq > this.lastSyncSeq) {
           this.lastSyncSeq = frame.seq;
+        }
+
+        const sent = inflight?.sha256;
+        if (sent && (frame.conflict_fork_path || (frame.content_sha256 && frame.content_sha256 !== sent))) {
+          await this.serial(() => this.takeHubVersion(relPath, sent));
         }
 
         await this.savePersistedState();

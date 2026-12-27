@@ -80,6 +80,26 @@ export interface SyncChangeRecord {
 export interface SyncChangesResponse {
   latest_seq: number;
   changes: SyncChangeRecord[];
+  /** Missing on hubs older than the paged catch-up. */
+  has_more?: boolean;
+  next_since?: number;
+}
+
+export interface SyncManifestResponse {
+  seq: number;
+  files: { rel_path: string; sha256: string }[];
+}
+
+export interface HubCheck {
+  /** On the hub, not here. */
+  missing: string[];
+  /** Both have it, with other content. */
+  different: string[];
+  /** Only here and never synced: would be sent to the hub. */
+  newHere: string[];
+  /** Only here, synced once and unchanged: gone on the hub, would go to the trash. */
+  goneOnHub: string[];
+  hashes: Record<string, string>;
 }
 
 export interface SyncFileResponse {
@@ -98,6 +118,7 @@ export type ClientWsFrame =
       since: number;
       device_id?: string;
       platform?: DevicePlatform;
+      live_only?: boolean;
     }
   | {
       type: "status";

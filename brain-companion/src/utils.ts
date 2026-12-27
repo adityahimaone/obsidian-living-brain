@@ -103,8 +103,7 @@ export function isExcludedPath(
 export function buildWsUrl(
   serverUrl: string,
   deviceName: string,
-  since: number,
-  token: string
+  since: number
 ): string {
   const trimmed = serverUrl.trim().replace(/\/+$/, "");
   let wsBase: string;
@@ -121,9 +120,6 @@ export function buildWsUrl(
   const params = new URLSearchParams();
   params.set("device", deviceName || "obsidian-device");
   params.set("since", String(Math.max(0, Math.floor(since))));
-  if (token) {
-    params.set("token", token);
-  }
   return `${wsBase}/sync/ws?${params.toString()}`;
 }
 
@@ -191,6 +187,14 @@ export function parseConflictForkPath(forkPath: string): {
     timestamp: null,
     losingActor: "unknown",
   };
+}
+
+/** A conflict file name in the same shape the hub uses, so the conflicts list finds it. */
+export function conflictCopyPath(relPath: string, device: string, now: Date, n = 1): string {
+  const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "note";
+  const name = (relPath.split("/").pop() ?? relPath).replace(/\.md$/i, "");
+  const stamp = now.toISOString().replace(/\.\d+Z$/, "Z").replace(/:/g, "-");
+  return `_system/_conflicts/${plain(name)}.${stamp}.${plain(device)}${n > 1 ? `-${n}` : ""}.conflict.md`;
 }
 
 export type DiffLineKind = "add" | "del" | "hunk" | "meta" | "ctx";
