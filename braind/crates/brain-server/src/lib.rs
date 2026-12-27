@@ -178,6 +178,7 @@ pub fn build_tailnet_router(state: Arc<AppState>) -> Router {
         .route("/sync/ws", get(sync::ws::get_sync_ws))
         .route("/sync/changes", get(sync::ws::get_sync_changes))
         .route("/sync/file", get(sync::ws::get_sync_file))
+        .route("/sync/manifest", get(sync::ws::get_sync_manifest))
         .route("/mcp", post(mcp::post_mcp))
         .route(
             "/api/plugin/jev/classify/{id}",

@@ -307,6 +307,20 @@ pub fn execute_trigger_device_sync(
     state: &AppState,
     raw_device_id: Option<String>,
 ) -> Response {
+    match trigger_device_sync(state, raw_device_id) {
+        Ok(body) => Json(body).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err})),
+        )
+            .into_response(),
+    }
+}
+
+pub fn trigger_device_sync(
+    state: &AppState,
+    raw_device_id: Option<String>,
+) -> Result<Value, String> {
     let target_device_id = raw_device_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -314,13 +328,7 @@ pub fn execute_trigger_device_sync(
     let connected = state.connected_ws_device_ids();
     let devices = match state.db.list_devices_with_progress(&connected) {
         Ok((_, _, devices)) => devices,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": err.to_string()})),
-            )
-                .into_response();
-        }
+        Err(err) => return Err(err.to_string()),
     };
 
     let requested_at = state.broadcast_sync_now(target_device_id.clone());
@@ -374,13 +382,12 @@ pub fn execute_trigger_device_sync(
         (true, true) => "No client devices connected yet; sync broadcast sent".to_string(),
     };
 
-    Json(serde_json::json!({
+    Ok(serde_json::json!({
         "triggered": triggered,
         "offline_queued": offline_queued,
         "requested_at": requested_at,
         "message": message,
     }))
-    .into_response()
 }
 
 pub async fn post_devices_sync(

@@ -21,8 +21,9 @@ use brain_core::{
     parser::ofm::parse_ofm,
 };
 
-use crate::auth::authenticate_bearer;
+use crate::auth::{TailnetPrincipal, authenticate_bearer};
 use crate::state::AppState;
+use crate::web::api::trigger_device_sync;
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -106,6 +107,13 @@ pub async fn post_mcp(
         Ok(p) => p,
         Err(err_resp) => return err_resp.into_response(),
     };
+    if matches!(principal, TailnetPrincipal::Device { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "device tokens cannot use MCP"})),
+        )
+            .into_response();
+    }
     let agent = principal.as_agent_config();
 
     if req.jsonrpc != "2.0" {
@@ -262,6 +270,27 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "text_or_note_id": { "type": "string", "description": "Either an accessible note id/slug or raw Markdown text" }
                 }
+            }
+        },
+        {
+            "name": "vault_status",
+            "description": "Vault and sync health: newest change number, note and queue counts, and how far each device is. No network addresses.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "vault_map",
+            "description": "The whole readable vault in compact form: taxonomy, folders, notes as [slug, title, folder index, domain, updated day] and links as [from index, to index]. No note text. Pass the last `version` as `since` to get `unchanged` when nothing moved.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "since": { "type": "string" } }
+            }
+        },
+        {
+            "name": "request_sync",
+            "description": "Ask connected devices to sync now; offline ones do so when they return. Needs `can_request_sync` for this token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "device": { "type": "string", "description": "Device id. Leave out for all devices." } }
             }
         },
         {
@@ -441,6 +470,24 @@ async fn dispatch_tool(state: &AppState, agent: &AgentConfig, name: &str, args: 
                 Err(err) => tool_err(format!("traverse_graph failed: {err}")),
             }
         }
+        "vault_status" => handle_vault_status(state, agent),
+        "vault_map" => {
+            let since = args.get("since").and_then(|v| v.as_str());
+            handle_vault_map(state, agent, &access, since)
+        }
+        "request_sync" => {
+            if !agent.can_request_sync {
+                return tool_err("request_sync is not allowed for this token");
+            }
+            let device = args.get("device").and_then(|v| v.as_str()).map(str::to_string);
+            let _ = state
+                .db
+                .record_audit_log(&agent.id, "request_sync", device.as_deref(), None);
+            match trigger_device_sync(state, device) {
+                Ok(body) => tool_ok(body),
+                Err(err) => tool_err(format!("request_sync failed: {err}")),
+            }
+        }
         "write_memory" => handle_write_memory(state, agent, args).await,
         "propose_edit" => handle_propose_edit(state, agent, &access, args),
         "jev_classify" => handle_jev_classify(state, agent, &access, args).await,
@@ -466,6 +513,119 @@ async fn dispatch_tool(state: &AppState, agent: &AgentConfig, name: &str, args: 
         }
         unknown => tool_err(format!("unknown tool: {unknown}")),
     }
+}
+
+/// Compact answers carry the text only, so large payloads are not sent twice.
+fn tool_compact(payload: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": false
+    })
+}
+
+fn handle_vault_status(state: &AppState, agent: &AgentConfig) -> Value {
+    let stats = match state.db.get_dashboard_stats() {
+        Ok(s) => s,
+        Err(err) => return tool_err(format!("vault_status failed: {err}")),
+    };
+    let devices = match state.db.list_devices_with_progress(&state.connected_ws_device_ids()) {
+        Ok((_, _, devices)) => devices,
+        Err(err) => return tool_err(format!("vault_status failed: {err}")),
+    };
+    let devices: Vec<Value> = devices
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.device_id,
+                "name": d.device_name,
+                "platform": d.platform,
+                "role": d.role,
+                "state": d.state,
+                "last_sync_seq": d.last_sync_seq,
+                "progress_pct": d.progress_pct,
+                "last_seen_at": d.last_seen_at,
+            })
+        })
+        .collect();
+    let _ = state
+        .db
+        .record_audit_log(&agent.id, "vault_status", None, None);
+    tool_compact(json!({
+        "head_seq": stats.latest_sync_seq,
+        "total_notes": stats.total_notes,
+        "inbox": stats.inbox_count,
+        "triage": stats.pending_triage,
+        "proposals": stats.open_proposals,
+        "conflicts": stats.unresolved_conflicts,
+        "devices": devices,
+    }))
+}
+
+fn handle_vault_map(
+    state: &AppState,
+    agent: &AgentConfig,
+    access: &AccessScope,
+    since: Option<&str>,
+) -> Value {
+    let graph = match state.db.get_graph(access, None) {
+        Ok(g) => g,
+        Err(err) => return tool_err(format!("vault_map failed: {err}")),
+    };
+    let taxonomy = state.taxonomy_snapshot();
+    let head = state.db.latest_sync_seq().unwrap_or(0);
+    let version = format!(
+        "{head}.{}.{}.{}",
+        graph.nodes.len(),
+        graph.edges.len(),
+        taxonomy.version
+    );
+    if since == Some(version.as_str()) {
+        return tool_compact(json!({ "version": version, "unchanged": true }));
+    }
+    let updated = state.db.note_updated_days().unwrap_or_default();
+
+    let mut folders: Vec<String> = Vec::new();
+    let mut folder_index = std::collections::HashMap::new();
+    let mut note_index = std::collections::HashMap::new();
+    let notes: Vec<Value> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            note_index.insert(n.id.clone(), i);
+            let folder = n.rel_path.rsplit_once('/').map_or("", |(f, _)| f).to_string();
+            let f = *folder_index.entry(folder.clone()).or_insert_with(|| {
+                folders.push(folder);
+                folders.len() - 1
+            });
+            let domain = n
+                .tree_path
+                .as_deref()
+                .and_then(|t| t.split('/').next())
+                .unwrap_or("inbox");
+            let file = n.rel_path.rsplit('/').next().unwrap_or("");
+            json!([n.slug, n.title, f, domain, updated.get(&n.id), file])
+        })
+        .collect();
+    let links: Vec<Value> = graph
+        .edges
+        .iter()
+        .filter_map(|e| Some(json!([note_index.get(&e.source)?, note_index.get(&e.target)?])))
+        .collect();
+    let tree: Vec<Value> = taxonomy
+        .all_nodes_flat()
+        .into_iter()
+        .map(|n| json!({ "id": n.id, "label": n.label, "color": n.color }))
+        .collect();
+
+    let _ = state.db.record_audit_log(&agent.id, "vault_map", None, None);
+    tool_compact(json!({
+        "version": version,
+        "taxonomy": tree,
+        "folders": folders,
+        "notes": notes,
+        "links": links,
+    }))
 }
 
 async fn handle_write_memory(state: &AppState, agent: &AgentConfig, args: &Value) -> Value {
