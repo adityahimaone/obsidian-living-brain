@@ -194,6 +194,7 @@ function makeHarness(opts: {
       persistedSnapshots.push({
         lastSyncSeq: state.lastSyncSeq,
         knownHashes: { ...state.knownHashes },
+        pending: state.pending,
       });
     },
     notify: (msg) => notifications.push(msg),
@@ -491,6 +492,27 @@ describe("Offline sync_seq cursor progression & mobile wake-up catch-up", () => 
     expect(lastSaved.knownHashes["00-Inbox/obsolete.md"]).toBeUndefined();
 
     h.engine.stop();
+  });
+
+  it("sends a delete made offline after Obsidian was closed, unless the note came back", async () => {
+    const first = makeHarness({ initialState: { lastSyncSeq: 0, knownHashes: { "a.md": "x", "b.md": "y" } } });
+    await first.engine.pushLocalDelete("a.md");
+    await first.engine.pushLocalDelete("b.md");
+    const saved = first.persistedSnapshots[first.persistedSnapshots.length - 1];
+    expect(saved.pending?.map((p) => p.relPath)).toEqual(["a.md", "b.md"]);
+
+    const h = makeHarness({ initialState: saved });
+    await h.vault.write("b.md", "restored");
+    await h.engine.start();
+    h.sockets[0].open();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const sent = h.sockets[0].sentFrames().filter((f) => f.type === "delete" || f.type === "push");
+    expect(sent.map((f) => [f.type, f.rel_path])).toEqual([["delete", "a.md"], ["push", "b.md"]]);
+    h.engine.stop();
+    // Not confirmed, so it is still waiting.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.engine.buildStatusFrame().pending_ops).toBe(2);
   });
 
   it("queues local edits while offline and flushes them when WebSocket reconnects", async () => {

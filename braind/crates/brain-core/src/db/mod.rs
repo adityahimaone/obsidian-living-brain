@@ -303,6 +303,10 @@ pub struct DeviceSyncStatus {
     pub is_ws_connected: bool,
     pub last_seen_at: String,
     pub updated_at: String,
+    /// When the device last reported it had everything the hub had. Being online is not syncing.
+    pub last_synced_at: Option<String>,
+    /// What the plugin last said went wrong.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +322,8 @@ pub struct DeviceSyncUpsert {
     pub state: String,
     pub app_version: Option<String>,
     pub is_tailscale_online: Option<bool>,
+    /// `None` keeps the stored error, an empty text clears it.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -329,6 +335,14 @@ pub struct TailscalePeerUpsert {
     pub tailnet_ip: Option<String>,
     pub is_online: bool,
     pub last_seen_at: Option<String>,
+}
+
+/// How many notes a top-level folder holds, and how many of them a caller may list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderCount {
+    pub folder: String,
+    pub total: usize,
+    pub visible: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -676,6 +690,20 @@ impl BrainDb {
                 "ALTER TABLE notes ADD COLUMN excerpt TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
+        }
+
+        let mut device_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sync_devices)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in rows.flatten() {
+                device_cols.insert(col);
+            }
+        }
+        for col in ["last_synced_at", "last_error"] {
+            if !device_cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE sync_devices ADD COLUMN {col} TEXT"), [])?;
+            }
         }
 
         Ok(())
@@ -2372,16 +2400,23 @@ impl BrainDb {
             .map(i64::from)
             .unwrap_or_else(|| existing_ts.map(|(_, o)| o).unwrap_or(0));
 
+        let synced_now =
+            (input.last_sync_seq >= head_seq && input.pending_ops == 0).then(|| now.clone());
+        let error: Option<String> =
+            input.last_error.as_ref().map(|e| e.chars().take(200).collect());
+
         conn.execute(
             r#"
             INSERT INTO sync_devices (
                 device_id, device_name, platform, tailnet_ip, last_sync_seq,
                 synced_files, total_files, progress_pct, state, pending_ops,
-                app_version, is_tailscale_online, last_seen_at, updated_at
+                app_version, is_tailscale_online, last_seen_at, updated_at,
+                last_synced_at, last_error
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?13
+                ?11, ?12, ?13, ?13,
+                ?14, ?15
             )
             ON CONFLICT(device_id) DO UPDATE SET
                 device_name         = excluded.device_name,
@@ -2396,7 +2431,9 @@ impl BrainDb {
                 app_version         = COALESCE(excluded.app_version, sync_devices.app_version),
                 is_tailscale_online = excluded.is_tailscale_online,
                 last_seen_at        = excluded.last_seen_at,
-                updated_at          = excluded.updated_at
+                updated_at          = excluded.updated_at,
+                last_synced_at      = COALESCE(excluded.last_synced_at, sync_devices.last_synced_at),
+                last_error          = COALESCE(excluded.last_error, sync_devices.last_error)
             "#,
             params![
                 &input.device_id,
@@ -2411,8 +2448,15 @@ impl BrainDb {
                 input.pending_ops as i64,
                 &input.app_version,
                 merged_ts_online,
-                &now
+                &now,
+                synced_now,
+                &error
             ],
+        )?;
+        let (last_synced_at, last_error): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT last_synced_at, last_error FROM sync_devices WHERE device_id = ?1",
+            params![&input.device_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
         Ok(DeviceSyncStatus {
@@ -2437,6 +2481,8 @@ impl BrainDb {
             is_ws_connected,
             last_seen_at: now.clone(),
             updated_at: now,
+            last_synced_at,
+            last_error: last_error.filter(|e| !e.is_empty()),
         })
     }
 
@@ -2509,6 +2555,8 @@ impl BrainDb {
                 is_ws_connected: false,
                 last_seen_at: now.clone(),
                 updated_at: now,
+                last_synced_at: None,
+                last_error: None,
             });
         }
 
@@ -2609,7 +2657,8 @@ impl BrainDb {
         let row = conn.query_row(
             "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
                     synced_files, total_files, progress_pct, state, pending_ops,
-                    app_version, is_tailscale_online, last_seen_at, updated_at
+                    app_version, is_tailscale_online, last_seen_at, updated_at,
+                    last_synced_at, last_error
              FROM sync_devices WHERE device_id = ?1",
             params![&target_id],
             |r| row_to_device_status(r, head_seq, vault_total, is_ws),
@@ -2641,7 +2690,8 @@ impl BrainDb {
             .query_row(
                 "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
                         synced_files, total_files, progress_pct, state, pending_ops,
-                        app_version, is_tailscale_online, last_seen_at, updated_at
+                        app_version, is_tailscale_online, last_seen_at, updated_at,
+                        last_synced_at, last_error
                  FROM sync_devices WHERE device_id = ?1",
                 params![device_id],
                 |r| row_to_device_status(r, head_seq, vault_total, false),
@@ -2663,7 +2713,8 @@ impl BrainDb {
         let mut stmt = conn.prepare(
             "SELECT device_id, device_name, platform, tailnet_ip, last_sync_seq,
                     synced_files, total_files, progress_pct, state, pending_ops,
-                    app_version, is_tailscale_online, last_seen_at, updated_at
+                    app_version, is_tailscale_online, last_seen_at, updated_at,
+                    last_synced_at, last_error
              FROM sync_devices",
         )?;
         let mut devices = stmt
@@ -2690,6 +2741,27 @@ impl BrainDb {
     }
 
     // --- Dashboard Summary Stats ---
+
+    /// Note counts by top-level folder ("" is the root), so a caller can see what it is not shown.
+    pub fn folder_counts(&self, access: &AccessScope) -> BrainResult<Vec<FolderCount>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT rel_path, security_zone FROM notes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut folders = std::collections::BTreeMap::<String, (usize, usize)>::new();
+        for row in rows {
+            let (path, zone) = row?;
+            let folder = path.split_once('/').map_or("", |(top, _)| top).to_string();
+            let count = folders.entry(folder).or_default();
+            count.0 += 1;
+            if access.allows_path(&path, zone.parse().unwrap_or(SecurityZone::Private)) {
+                count.1 += 1;
+            }
+        }
+        Ok(folders
+            .into_iter()
+            .map(|(folder, (total, visible))| FolderCount { folder, total, visible })
+            .collect())
+    }
 
     pub fn get_dashboard_stats(&self) -> BrainResult<DashboardStats> {
         let conn = self.conn.lock().expect("db mutex poisoned");
@@ -3479,6 +3551,8 @@ fn row_to_device_status(
     let is_tailscale_online = r.get::<_, i64>(11)? != 0;
     let last_seen_at: String = r.get(12)?;
     let updated_at: String = r.get(13)?;
+    let last_synced_at: Option<String> = r.get(14)?;
+    let last_error: Option<String> = r.get::<_, Option<String>>(15)?.filter(|e| !e.is_empty());
 
     let is_hub = device_id == "vps-hub";
     if is_hub {
@@ -3500,6 +3574,8 @@ fn row_to_device_status(
             is_ws_connected: false,
             last_seen_at,
             updated_at,
+            last_synced_at: None,
+            last_error: None,
         });
     }
 
@@ -3553,6 +3629,8 @@ fn row_to_device_status(
         is_ws_connected,
         last_seen_at,
         updated_at,
+        last_synced_at,
+        last_error,
     })
 }
 
