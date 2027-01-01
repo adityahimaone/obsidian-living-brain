@@ -5,6 +5,7 @@ import {
   DevicePlatform,
   DeviceSyncState,
   HubCheck,
+  PendingOp,
   ServerWsFrame,
   SyncChangeRecord,
   SyncConnectionState,
@@ -57,6 +58,7 @@ export type WebSocketFactory = (url: string) => SyncWebSocketLike;
 export interface SyncStatePersistence {
   lastSyncSeq: number;
   knownHashes: Record<string, string>;
+  pending?: PendingOp[];
 }
 
 export interface SyncEngineOptions {
@@ -81,12 +83,6 @@ export interface SyncEngineOptions {
 
 const WS_OPEN = 1;
 const DELETED_SENTINEL = "__BRAIN_DELETED__";
-
-interface PendingOp {
-  kind: "upsert" | "delete" | "rename";
-  relPath: string;
-  oldPath?: string;
-}
 
 export class SyncEngine {
   private readonly vault: SyncVaultAdapter;
@@ -148,7 +144,7 @@ export class SyncEngine {
   /** Tracks pending request_id -> local hash in flight so ack updates knownHashes accurately. */
   private readonly inflightPushes = new Map<
     string,
-    { relPath: string; sha256: string | null }
+    { relPath: string; sha256: string | null; op: PendingOp }
   >();
 
   constructor(options: SyncEngineOptions) {
@@ -180,6 +176,7 @@ export class SyncEngine {
     this.lastSyncSeq = Math.max(0, options.initialState.lastSyncSeq || 0);
     this.knownHashes = { ...(options.initialState.knownHashes || {}) };
     this.totalFilesEstimate = Object.keys(this.knownHashes).length;
+    for (const op of options.initialState.pending ?? []) this.offlineQueue.set(op.relPath, op);
   }
 
   getPlatform(): DevicePlatform {
@@ -267,6 +264,7 @@ export class SyncEngine {
       }
       this.ws = null;
     }
+    this.requeueInflight();
     this.setState("offline");
   }
 
@@ -680,13 +678,13 @@ export class SyncEngine {
     }
 
     if (!this.isSocketOpen()) {
-      this.offlineQueue.set(relPath, { kind: "upsert", relPath });
+      await this.queue({ kind: "upsert", relPath });
       return false;
     }
 
     const requestId = makeRequestId();
     this.lastPushed.set(relPath, contentSha);
-    this.inflightPushes.set(requestId, { relPath, sha256: contentSha });
+    this.inflightPushes.set(requestId, { relPath, sha256: contentSha, op: { kind: "upsert", relPath } });
     this.sendFrame({
       type: "push",
       request_id: requestId,
@@ -712,12 +710,12 @@ export class SyncEngine {
 
     const baseSha = this.knownHashes[relPath] ?? null;
     if (!this.isSocketOpen()) {
-      this.offlineQueue.set(relPath, { kind: "delete", relPath });
+      await this.queue({ kind: "delete", relPath });
       return false;
     }
 
     const requestId = makeRequestId();
-    this.inflightPushes.set(requestId, { relPath, sha256: null });
+    this.inflightPushes.set(requestId, { relPath, sha256: null, op: { kind: "delete", relPath } });
     this.sendFrame({
       type: "delete",
       request_id: requestId,
@@ -747,11 +745,7 @@ export class SyncEngine {
 
     const baseSha = this.knownHashes[oldPath] ?? null;
     if (!this.isSocketOpen()) {
-      this.offlineQueue.set(newPath, {
-        kind: "rename",
-        relPath: newPath,
-        oldPath,
-      });
+      await this.queue({ kind: "rename", relPath: newPath, oldPath });
       return false;
     }
 
@@ -759,6 +753,7 @@ export class SyncEngine {
     this.inflightPushes.set(requestId, {
       relPath: newPath,
       sha256: contentSha ?? baseSha,
+      op: { kind: "rename", relPath: newPath, oldPath },
     });
     this.sendFrame({
       type: "rename",
@@ -962,6 +957,8 @@ export class SyncEngine {
       if (this.ws === socket) {
         this.ws = null;
       }
+      this.requeueInflight();
+      void this.savePersistedState();
       if (!this.stopped) {
         this.setState("offline");
         this.scheduleReconnect();
@@ -1158,11 +1155,27 @@ export class SyncEngine {
       if (op.kind === "upsert") {
         await this.pushLocalUpsert(op.relPath);
       } else if (op.kind === "delete") {
-        await this.pushLocalDelete(op.relPath);
+        // A note that is back since it was queued is sent, never deleted on the hub.
+        if (await this.vault.exists(op.relPath)) await this.pushLocalUpsert(op.relPath);
+        else await this.pushLocalDelete(op.relPath);
       } else if (op.kind === "rename" && op.oldPath) {
         await this.pushLocalRename(op.oldPath, op.relPath);
       }
     }
+    await this.savePersistedState();
+  }
+
+  /** No answer will come on a closed socket, so what was sent and not confirmed is sent again. */
+  private requeueInflight(): void {
+    for (const { op } of this.inflightPushes.values()) {
+      if (!this.offlineQueue.has(op.relPath)) this.offlineQueue.set(op.relPath, op);
+    }
+    this.inflightPushes.clear();
+  }
+
+  private async queue(op: PendingOp): Promise<void> {
+    this.offlineQueue.set(op.relPath, op);
+    await this.savePersistedState();
   }
 
   private async refreshServerCounts(): Promise<void> {
@@ -1228,6 +1241,7 @@ export class SyncEngine {
       pending_ops: pendingOps,
       state: overrides?.state ?? defaultState,
       app_version: this.appVersion,
+      last_error: this.lastError ?? "",
     };
   }
 
@@ -1262,8 +1276,10 @@ export class SyncEngine {
   private scheduleReconnect(): void {
     if (this.stopped || !this.getSettings().autoSync) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    const delay = Math.min(30_000, 1000 * Math.pow(2, this.reconnectAttempts));
-    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
+    // Up to five minutes, spread out so devices do not all return in the same second.
+    const base = Math.min(300_000, 1000 * Math.pow(2, this.reconnectAttempts));
+    const delay = base * (0.8 + Math.random() * 0.4);
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 9);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connectWebSocket();
@@ -1341,6 +1357,7 @@ export class SyncEngine {
     await this.persistState({
       lastSyncSeq: this.lastSyncSeq,
       knownHashes: { ...this.knownHashes },
+      pending: [...this.offlineQueue.values(), ...[...this.inflightPushes.values()].map((p) => p.op)],
     });
   }
 }

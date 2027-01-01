@@ -1,6 +1,6 @@
 {
   "name": "brain-companion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Unified mobile-compatible Obsidian sync and Jev/Agent control plane plugin for braind",
   "main": "main.js",
   "scripts": {

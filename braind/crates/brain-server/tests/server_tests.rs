@@ -2361,6 +2361,18 @@ async fn vault_tools_give_map_and_status_within_the_read_prefixes() {
     assert!(!status["content"][0]["text"].as_str().unwrap().contains("100.64"));
     let pc = payload(&status)["devices"].as_array().unwrap().iter().find(|d| d["name"] == "pc").unwrap().clone();
     assert_eq!(pc["state"], "never");
+    assert!(pc["last_synced_at"].is_null());
+
+    // Counts cover the whole hub, and say how much of each folder this token is shown.
+    let counts = |v: &serde_json::Value, key: &str| -> u64 {
+        v["folders"].as_array().unwrap().iter().map(|f| f[key].as_u64().unwrap()).sum()
+    };
+    let wide = payload(&status);
+    assert_eq!(counts(&wide, "total"), wide["total_notes"].as_u64().unwrap());
+    assert_eq!(counts(&wide, "visible"), 3);
+    let limited = payload(&mcp_call(&h, "sp-token-456", "vault_status", json!({})).await);
+    assert_eq!(counts(&limited, "total"), counts(&wide, "total"));
+    assert_eq!(counts(&limited, "visible"), 0);
 
     let denied = mcp_call(&h, "ag-token-123", "request_sync", json!({})).await;
     assert_eq!(denied["isError"], true);

@@ -23,6 +23,14 @@ export interface PersistedPluginData {
   settings: BrainCompanionSettings;
   lastSyncSeq: number;
   knownHashes: Record<string, string>;
+  /** Changes the hub has not confirmed, kept so closing Obsidian does not lose a delete or a rename. */
+  pending?: PendingOp[];
+}
+
+export interface PendingOp {
+  kind: "upsert" | "delete" | "rename";
+  relPath: string;
+  oldPath?: string;
 }
 
 export const DEFAULT_EXCLUDED_PREFIXES = [
@@ -131,6 +139,8 @@ export type ClientWsFrame =
       pending_ops: number;
       state: DeviceSyncState;
       app_version: string;
+      /** Empty when nothing is wrong, which clears what the hub remembered. */
+      last_error: string;
     }
   | {
       type: "push";

@@ -65,6 +65,8 @@ enum ClientWsFrame {
         state: Option<String>,
         #[serde(default)]
         app_version: Option<String>,
+        #[serde(default)]
+        last_error: Option<String>,
     },
     Push {
         #[serde(default)]
@@ -418,6 +420,7 @@ async fn handle_ws_connection(
             state: "synced".to_string(),
             app_version: None,
             is_tailscale_online: None,
+            last_error: None,
         },
         true,
     ) {
@@ -480,6 +483,7 @@ async fn handle_ws_connection(
                                 pending_ops,
                                 state: status_state,
                                 app_version,
+                                last_error,
                             }) => {
                                 if !device_name.trim().is_empty() {
                                     device = device_name.trim().to_string();
@@ -521,6 +525,7 @@ async fn handle_ws_connection(
                                         state: status_state.unwrap_or_else(|| "synced".to_string()),
                                         app_version: last_app_version.clone(),
                                         is_tailscale_online: None,
+                                        last_error,
                                     },
                                     true,
                                 ) {
@@ -587,6 +592,7 @@ async fn handle_ws_connection(
                                                 },
                                                 app_version: last_app_version.clone(),
                                                 is_tailscale_online: None,
+                                                last_error: None,
                                             },
                                             true,
                                         ) {

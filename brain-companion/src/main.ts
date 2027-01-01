@@ -262,6 +262,7 @@ export default class BrainCompanionPlugin extends Plugin {
         raw?.knownHashes && typeof raw.knownHashes === "object"
           ? { ...raw.knownHashes }
           : {},
+      pending: Array.isArray(raw?.pending) ? raw.pending : [],
     };
 
     // Persist newly generated deviceId immediately so identity remains stable across restarts
@@ -275,6 +276,7 @@ export default class BrainCompanionPlugin extends Plugin {
       settings: this.settings,
       lastSyncSeq: this.persistedState.lastSyncSeq,
       knownHashes: this.persistedState.knownHashes,
+      pending: this.persistedState.pending,
     };
     await this.saveData(payload);
   }

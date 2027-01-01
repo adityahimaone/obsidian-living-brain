@@ -544,9 +544,20 @@ fn handle_vault_status(state: &AppState, agent: &AgentConfig) -> Value {
                 "last_sync_seq": d.last_sync_seq,
                 "progress_pct": d.progress_pct,
                 "last_seen_at": d.last_seen_at,
+                "last_synced_at": d.last_synced_at,
+                "last_error": d.last_error,
+                "pending_ops": d.pending_ops,
+                "app_version": d.app_version,
+                "connected": d.is_ws_connected,
             })
         })
         .collect();
+    let folders = match state.db.folder_counts(&AccessScope::Agent {
+        read_prefixes: agent.read_prefixes.clone(),
+    }) {
+        Ok(f) => f,
+        Err(err) => return tool_err(format!("vault_status failed: {err}")),
+    };
     let _ = state
         .db
         .record_audit_log(&agent.id, "vault_status", None, None);
@@ -558,6 +569,7 @@ fn handle_vault_status(state: &AppState, agent: &AgentConfig) -> Value {
         "proposals": stats.open_proposals,
         "conflicts": stats.unresolved_conflicts,
         "devices": devices,
+        "folders": folders,
     }))
 }
 
